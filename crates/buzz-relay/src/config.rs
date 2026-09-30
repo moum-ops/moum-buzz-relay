@@ -164,6 +164,11 @@ pub struct Config {
     pub db_read_pool_size: Option<u32>,
     /// Public WebSocket URL of this relay, advertised in NIP-11.
     pub relay_url: String,
+    /// Extra relay URLs ("doors") that serve the deployment community
+    /// (`BUZZ_RELAY_URL_ALIASES`), each with its own scheme. Empty when unset,
+    /// which keeps the single-URL behaviour byte for byte. See
+    /// [`crate::tenant::RelayDoors`].
+    pub relay_doors: crate::tenant::RelayDoors,
     /// Public WebSocket URL of the dedicated device-pairing relay, when configured.
     pub pairing_relay_url: Option<String>,
     /// Maximum number of concurrent WebSocket connections.
@@ -447,6 +452,91 @@ fn parse_operator_api_origin(raw: &str) -> Result<String, ConfigError> {
     Ok(raw.trim_end_matches('/').to_string())
 }
 
+/// Parse `BUZZ_RELAY_URL_ALIASES` into the deployment's relay URL doors.
+///
+/// Format: a comma-separated list of relay URLs, e.g.
+/// `wss://buzz.example.internal` or `wss://a.example,ws://door.lan:8080`. Each
+/// entry is another address of the *deployment community* (the `RELAY_URL`
+/// authority) and carries its own scheme, which becomes the NIP-42 / NIP-98 /
+/// media / invite scheme for requests arriving on that door.
+///
+/// Unset, blank, or only separators → no doors, which keeps the single-URL
+/// behaviour byte for byte. Every other problem is a hard startup error, never
+/// a warning — a typo must not silently change host binding:
+/// - the scheme is `ws` or `wss`;
+/// - there is a host; the path is empty or `/`; no query, fragment, or
+///   userinfo;
+/// - the authority (host plus an explicit non-default port) goes through
+///   [`buzz_core::tenant::relay_url_authority`] and the same
+///   `communities.host` grammar operator provisioning enforces
+///   ([`crate::handlers::community_provisioning::normalize_candidate_host`]);
+/// - `RELAY_URL` itself must have a host (the doors bind its community);
+/// - a door may not equal the `RELAY_URL` authority (whatever the scheme — the
+///   exact lookup would always win, so the entry could never take effect);
+/// - no two entries may share an authority, whatever their schemes.
+///
+/// Collisions with an existing `communities.host` row are checked at startup
+/// against the database (`main.rs`), since config parsing has no DB.
+pub(crate) fn parse_relay_url_aliases(
+    relay_url: &str,
+    raw: &str,
+) -> Result<crate::tenant::RelayDoors, ConfigError> {
+    let entries: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    if entries.is_empty() {
+        return Ok(crate::tenant::RelayDoors::default());
+    }
+
+    let canonical = buzz_core::tenant::relay_url_authority(relay_url);
+    if canonical.is_empty() {
+        return Err(ConfigError::InvalidValue(format!(
+            "BUZZ_RELAY_URL_ALIASES requires RELAY_URL to have a host (got {relay_url:?})"
+        )));
+    }
+
+    let mut doors = std::collections::HashMap::new();
+    for entry in entries {
+        let invalid = |why: &str| {
+            ConfigError::InvalidValue(format!("BUZZ_RELAY_URL_ALIASES entry {entry:?}: {why}"))
+        };
+        let parsed = url::Url::parse(entry).map_err(|e| invalid(&format!("not a URL: {e}")))?;
+        let secure = match parsed.scheme() {
+            "wss" => true,
+            "ws" => false,
+            _ => return Err(invalid("scheme must be ws:// or wss://")),
+        };
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(invalid("userinfo is not allowed"));
+        }
+        if parsed.path() != "/" && !parsed.path().is_empty() {
+            return Err(invalid("a path is not allowed"));
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(invalid("a query or fragment is not allowed"));
+        }
+        let authority = buzz_core::tenant::relay_url_authority(entry);
+        if authority.is_empty() {
+            return Err(invalid("no host"));
+        }
+        let authority =
+            crate::handlers::community_provisioning::normalize_candidate_host(&authority)
+                .map_err(|e| invalid(&e))?;
+        if authority == canonical {
+            return Err(invalid(&format!(
+                "equals the RELAY_URL authority {canonical:?}"
+            )));
+        }
+        if doors.insert(authority.clone(), secure).is_some() {
+            return Err(invalid(&format!("duplicate door authority {authority:?}")));
+        }
+    }
+
+    Ok(crate::tenant::RelayDoors::new(canonical, doors))
+}
+
 const DEFAULT_PUSH_GATEWAY_DELIVERY_URL: &str = "https://push.buzz.xyz/v1/deliveries/apns";
 
 fn parse_push_gateway_delivery_url(raw: &str) -> Result<url::Url, ConfigError> {
@@ -613,6 +703,11 @@ impl Config {
 
         let relay_url =
             std::env::var("RELAY_URL").unwrap_or_else(|_| "ws://localhost:3000".to_string());
+
+        let relay_doors = parse_relay_url_aliases(
+            &relay_url,
+            &std::env::var("BUZZ_RELAY_URL_ALIASES").unwrap_or_default(),
+        )?;
 
         let pairing_relay_url = std::env::var("BUZZ_PAIRING_RELAY_URL")
             .ok()
@@ -1211,6 +1306,7 @@ impl Config {
             db_pool_size,
             db_read_pool_size,
             relay_url,
+            relay_doors,
             pairing_relay_url,
             max_connections,
             max_concurrent_handlers,
@@ -1366,6 +1462,10 @@ mod tests {
         assert!(
             !config.allow_nip_oa_auth,
             "allow_nip_oa_auth should default to false"
+        );
+        assert!(
+            config.relay_doors.is_empty(),
+            "relay_doors should default empty (single-URL behaviour)"
         );
         assert!(
             !config.serve_git_web_gui,
@@ -2373,6 +2473,174 @@ mod tests {
         assert!(
             matches!(result, Err(ConfigError::InvalidValue(ref msg)) if msg.contains("BUZZ_GIT_REPO_PATH")),
             "expected InvalidValue mentioning BUZZ_GIT_REPO_PATH, got {result:?}"
+        );
+    }
+
+    const DOOR_RELAY_URL: &str = "ws://buzz-relay.ai-ops-system.svc.cluster.local:3000";
+
+    #[test]
+    fn relay_url_aliases_unset_or_blank_is_no_doors() {
+        for raw in ["", "   ", ",", " , ,"] {
+            let doors = parse_relay_url_aliases(DOOR_RELAY_URL, raw).expect("blank is valid");
+            assert!(doors.is_empty(), "raw {raw:?}");
+            assert_eq!(
+                doors,
+                crate::tenant::RelayDoors::default(),
+                "blank must be the exact default (byte-identical binding)"
+            );
+        }
+    }
+
+    #[test]
+    fn relay_url_aliases_accepts_wss_and_ws_doors_with_their_schemes() {
+        let doors = parse_relay_url_aliases(
+            DOOR_RELAY_URL,
+            "wss://buzz.moum.internal, ws://door.lan:8080/ ,wss://Other.Example.:443",
+        )
+        .expect("valid doors");
+        assert_eq!(
+            doors.canonical(),
+            "buzz-relay.ai-ops-system.svc.cluster.local:3000"
+        );
+        assert_eq!(doors.door_secure("buzz.moum.internal"), Some(true));
+        assert_eq!(doors.door_secure("door.lan:8080"), Some(false));
+        assert_eq!(
+            doors.door_secure("other.example"),
+            Some(true),
+            "authority is normalized (case, trailing dot, default port)"
+        );
+        assert_eq!(doors.door_secure(doors.canonical()), None);
+        assert_eq!(
+            doors.door_urls(),
+            vec![
+                "ws://door.lan:8080".to_string(),
+                "wss://buzz.moum.internal".to_string(),
+                "wss://other.example".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn relay_url_aliases_keeps_nondefault_ports_and_ipv6() {
+        let doors =
+            parse_relay_url_aliases(DOOR_RELAY_URL, "wss://relay.example:8443,ws://[::1]:3001")
+                .expect("valid doors");
+        assert_eq!(doors.door_secure("relay.example:8443"), Some(true));
+        assert_eq!(doors.door_secure("[::1]:3001"), Some(false));
+    }
+
+    fn assert_alias_rejected(raw: &str, needle: &str) {
+        match parse_relay_url_aliases(DOOR_RELAY_URL, raw) {
+            Err(ConfigError::InvalidValue(msg)) => assert!(
+                msg.contains("BUZZ_RELAY_URL_ALIASES") && msg.contains(needle),
+                "raw {raw:?}: message {msg:?} should mention {needle:?}"
+            ),
+            other => panic!("raw {raw:?} should be rejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn relay_url_aliases_rejects_non_websocket_schemes() {
+        for raw in [
+            "https://buzz.moum.internal",
+            "http://buzz.moum.internal",
+            "ftp://buzz.moum.internal",
+        ] {
+            assert_alias_rejected(raw, "scheme must be ws:// or wss://");
+        }
+    }
+
+    #[test]
+    fn relay_url_aliases_rejects_non_urls_and_bare_hosts() {
+        for raw in ["buzz.moum.internal", "not a url", "wss://"] {
+            assert!(
+                parse_relay_url_aliases(DOOR_RELAY_URL, raw).is_err(),
+                "raw {raw:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn relay_url_aliases_rejects_path_query_fragment_and_userinfo() {
+        assert_alias_rejected("wss://buzz.moum.internal/relay", "a path is not allowed");
+        assert_alias_rejected("wss://buzz.moum.internal//", "a path is not allowed");
+        assert_alias_rejected("wss://buzz.moum.internal/?x=1", "query or fragment");
+        assert_alias_rejected("wss://buzz.moum.internal?", "query or fragment");
+        assert_alias_rejected("wss://buzz.moum.internal#frag", "query or fragment");
+        assert_alias_rejected("wss://user@buzz.moum.internal", "userinfo");
+        assert_alias_rejected("wss://user:pw@buzz.moum.internal", "userinfo");
+    }
+
+    #[test]
+    fn relay_url_aliases_rejects_the_canonical_authority_in_any_scheme() {
+        for raw in [
+            "ws://buzz-relay.ai-ops-system.svc.cluster.local:3000",
+            "wss://buzz-relay.ai-ops-system.svc.cluster.local:3000",
+            "ws://BUZZ-RELAY.ai-ops-system.svc.cluster.local:3000/",
+        ] {
+            assert_alias_rejected(raw, "equals the RELAY_URL authority");
+        }
+        // A trailing dot before an explicit port is not normalized away (same
+        // as a request `Host` of that shape), so it is not an equal authority
+        // — but it is still refused, by the host grammar.
+        assert_alias_rejected(
+            "ws://buzz-relay.ai-ops-system.svc.cluster.local.:3000",
+            "empty label",
+        );
+        // Default-port collapse: RELAY_URL wss://relay.example and a ws door on
+        // relay.example:443 are the same authority.
+        assert!(matches!(
+            parse_relay_url_aliases("wss://relay.example", "ws://relay.example:443"),
+            Err(ConfigError::InvalidValue(ref msg)) if msg.contains("equals the RELAY_URL authority")
+        ));
+    }
+
+    #[test]
+    fn relay_url_aliases_rejects_duplicate_authorities_whatever_the_scheme() {
+        assert_alias_rejected(
+            "wss://buzz.moum.internal,wss://buzz.moum.internal",
+            "duplicate door authority",
+        );
+        assert_alias_rejected(
+            "wss://buzz.moum.internal,ws://BUZZ.moum.internal:80",
+            "duplicate door authority",
+        );
+    }
+
+    #[test]
+    fn relay_url_aliases_requires_a_relay_url_host() {
+        assert!(matches!(
+            parse_relay_url_aliases("not a url", "wss://buzz.moum.internal"),
+            Err(ConfigError::InvalidValue(ref msg)) if msg.contains("requires RELAY_URL to have a host")
+        ));
+        // ...but only when doors are actually configured.
+        assert!(parse_relay_url_aliases("not a url", "")
+            .expect("no doors, no requirement")
+            .is_empty());
+    }
+
+    #[test]
+    fn relay_url_aliases_is_read_by_from_env() {
+        // Only a VALID value is ever put in the process env: other modules'
+        // tests call `Config::from_env()` outside ENV_MUTEX, and a malformed
+        // value would make them fail spuriously. The reject matrix above
+        // covers malformed input through the same parser `from_env` calls.
+        let _guard = ENV_MUTEX.lock().unwrap();
+        let previous = std::env::var_os("BUZZ_RELAY_URL_ALIASES");
+        std::env::set_var("BUZZ_RELAY_URL_ALIASES", "wss://door-from-env.example");
+        let loaded = Config::from_env();
+        match previous {
+            Some(v) => std::env::set_var("BUZZ_RELAY_URL_ALIASES", v),
+            None => std::env::remove_var("BUZZ_RELAY_URL_ALIASES"),
+        }
+        let config = loaded.expect("valid alias config loads");
+        assert_eq!(
+            config.relay_doors.door_secure("door-from-env.example"),
+            Some(true)
+        );
+        assert_eq!(
+            config.relay_doors.canonical(),
+            buzz_core::tenant::relay_url_authority(&config.relay_url)
         );
     }
 }

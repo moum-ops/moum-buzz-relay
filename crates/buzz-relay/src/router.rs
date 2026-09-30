@@ -340,19 +340,20 @@ async fn nip11_or_ws_handler(
     // tenant. NIP-11 above is served before binding and stays fail-open: an
     // unmapped host still gets the document (with host-scoped fields like
     // `icon` simply absent), so the doc cannot leak which hosts are mapped.
-    let tenant = match crate::tenant::bind_community(&state.db, raw_host).await {
-        Ok(ctx) => ctx,
-        Err(_) => {
-            // Generic rejection: do not distinguish "unmapped" from "lookup
-            // error", and never echo the host, so an unauthenticated caller
-            // cannot probe which communities exist on this deployment.
-            return (
-                StatusCode::NOT_FOUND,
-                "relay: no community is configured for this host",
-            )
-                .into_response();
-        }
-    };
+    let tenant =
+        match crate::tenant::bind_community(&state.db, raw_host, &state.config.relay_doors).await {
+            Ok(ctx) => ctx,
+            Err(_) => {
+                // Generic rejection: do not distinguish "unmapped" from "lookup
+                // error", and never echo the host, so an unauthenticated caller
+                // cannot probe which communities exist on this deployment.
+                return (
+                    StatusCode::NOT_FOUND,
+                    "relay: no community is configured for this host",
+                )
+                    .into_response();
+            }
+        };
 
     let max_frame_bytes = state.config.max_frame_bytes;
     match WebSocketUpgrade::from_request(req, &state).await {
@@ -507,7 +508,7 @@ fn build_cors_layer(cors_origins: &[String]) -> CorsLayer {
 #[cfg(test)]
 mod tests {
     use axum::{routing::get, Router};
-    use futures_util::SinkExt;
+    use futures_util::{SinkExt, StreamExt};
     use opentelemetry::trace::TracerProvider as _;
     use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
     use tokio::net::TcpListener;
@@ -764,6 +765,218 @@ mod tests {
             http.span_context.trace_id()
         );
         assert_eq!(datastore.parent_span_id, http.span_context.span_id());
+    }
+
+    // ── Relay URL doors (BUZZ_RELAY_URL_ALIASES) through the real router ────
+    //
+    // Postgres-bound like the rest of the crate's DB tests. It deliberately
+    // FAILS (rather than silently returning) when Postgres is unreachable, so
+    // `--ignored` can never report it green without having exercised it.
+    // Needs Postgres with migrations at DATABASE_URL (or BUZZ_TEST_DATABASE_URL)
+    // and Redis at REDIS_URL.
+
+    struct DoorFixture {
+        state: Arc<AppState>,
+        canonical_url: String,
+        canonical_host: String,
+        door_host: String,
+    }
+
+    async fn door_fixture() -> DoorFixture {
+        let run = uuid::Uuid::new_v4().simple().to_string();
+        let canonical_host = format!("canonical-{run}.test:3000");
+        let door_host = format!("door-{run}.test");
+        let canonical_url = format!("ws://{canonical_host}");
+
+        let mut config = crate::config::Config::from_env().expect("default config loads");
+        if let Ok(url) = std::env::var("BUZZ_TEST_DATABASE_URL") {
+            config.database_url = url;
+        }
+        config.require_relay_membership = false;
+        config.relay_url = canonical_url.clone();
+        config.relay_doors =
+            crate::config::parse_relay_url_aliases(&canonical_url, &format!("wss://{door_host}"))
+                .expect("valid door");
+
+        let pool = sqlx::PgPool::connect(&config.database_url)
+            .await
+            .expect("requires reachable Postgres (DATABASE_URL / BUZZ_TEST_DATABASE_URL)");
+        let db = buzz_db::Db::from_pool(pool.clone());
+        db.ensure_configured_community(&canonical_host)
+            .await
+            .expect("seed the deployment community");
+        let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
+            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
+            .expect("redis pool");
+        let pubsub = Arc::new(
+            buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
+                .await
+                .expect("pubsub manager (requires Redis)"),
+        );
+        let audit = buzz_audit::AuditService::new(pool.clone());
+        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let search = buzz_search::SearchService::new(pool.clone());
+        let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
+            db.clone(),
+            buzz_workflow::WorkflowConfig::default(),
+        ));
+        let media_storage = buzz_media::MediaStorage::new(&config.media).expect("media storage");
+        let (state, _audit_shutdown) = AppState::new(
+            config,
+            db,
+            redis_pool,
+            audit,
+            pubsub,
+            auth,
+            search,
+            workflow_engine,
+            nostr::Keys::generate(),
+            media_storage,
+        );
+        DoorFixture {
+            state: Arc::new(state),
+            canonical_url,
+            canonical_host,
+            door_host,
+        }
+    }
+
+    async fn root_status(state: Arc<AppState>, host: &str) -> StatusCode {
+        build_router(state)
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/")
+                    .header(axum::http::header::HOST, host)
+                    .header(axum::http::header::ACCEPT, "*/*")
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response")
+            .status()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn door_host_binds_through_the_router_and_unknown_host_is_404() {
+        let fx = door_fixture().await;
+        // GET / without nostr+json runs row-zero binding first: 404 when the
+        // host binds to nothing, the NIP-11 fallback (200) once bound.
+        assert_eq!(
+            root_status(fx.state.clone(), &fx.canonical_host).await,
+            StatusCode::OK,
+            "positive control: the canonical host binds"
+        );
+        assert_eq!(
+            root_status(fx.state.clone(), &fx.door_host).await,
+            StatusCode::OK,
+            "the door binds the deployment community"
+        );
+        assert_eq!(
+            root_status(fx.state.clone(), &format!("{}:443", fx.door_host)).await,
+            StatusCode::OK,
+            "the door with an explicit default port binds"
+        );
+        assert_eq!(
+            root_status(fx.state.clone(), "unknown-door.test").await,
+            StatusCode::NOT_FOUND,
+            "an unconfigured host stays unmapped"
+        );
+    }
+
+    /// One real WebSocket AUTH exchange: dial with `host`, answer the relay's
+    /// challenge with an AUTH event whose `relay` tag is `signed_relay_url`,
+    /// and return the relay's `OK` accepted flag.
+    async fn nip42_ok_over_socket(addr: std::net::SocketAddr, host: &str, signed: &str) -> bool {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = format!("ws://{addr}/")
+            .into_client_request()
+            .expect("client request");
+        request
+            .headers_mut()
+            .insert(axum::http::header::HOST, host.parse().expect("host header"));
+        let (mut client, _) = connect_async(request).await.expect("upgrade");
+        let challenge = loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), client.next())
+                .await
+                .expect("challenge within 5s")
+                .expect("socket open")
+                .expect("frame");
+            if let Message::Text(text) = frame {
+                let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+                if value[0] == "AUTH" {
+                    break value[1].as_str().expect("challenge string").to_string();
+                }
+            }
+        };
+        let keys = nostr::Keys::generate();
+        let event = nostr::EventBuilder::auth(
+            challenge,
+            nostr::RelayUrl::parse(signed).expect("relay url"),
+        )
+        .sign_with_keys(&keys)
+        .expect("sign AUTH");
+        let event_id = event.id.to_hex();
+        client
+            .send(Message::Text(
+                serde_json::json!(["AUTH", event]).to_string().into(),
+            ))
+            .await
+            .expect("send AUTH");
+        loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), client.next())
+                .await
+                .expect("OK within 5s")
+                .expect("socket open")
+                .expect("frame");
+            if let Message::Text(text) = frame {
+                let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+                if value[0] == "OK" && value[1] == event_id.as_str() {
+                    return value[2].as_bool().expect("OK flag");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn nip42_auth_over_a_real_socket_is_bound_per_door() {
+        let fx = door_fixture().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let app = build_router(fx.state.clone())
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+        let door_url = format!("wss://{}", fx.door_host);
+
+        // Each case dials a FRESH connection and signs that connection's own
+        // challenge, so a refusal can only be the relay URL, not a stale
+        // challenge. Positive controls run on the same code path.
+        assert!(
+            nip42_ok_over_socket(addr, &fx.canonical_host, &fx.canonical_url).await,
+            "canonical ws tag on the canonical host"
+        );
+        assert!(
+            nip42_ok_over_socket(addr, &fx.door_host, &door_url).await,
+            "door wss tag on the door host"
+        );
+        assert!(
+            !nip42_ok_over_socket(addr, &fx.door_host, &fx.canonical_url).await,
+            "canonical ws tag on the door host must be refused"
+        );
+        assert!(
+            !nip42_ok_over_socket(addr, &fx.canonical_host, &door_url).await,
+            "door tag on the canonical host must be refused"
+        );
+        assert!(
+            !nip42_ok_over_socket(addr, &fx.door_host, &format!("ws://{}", fx.door_host)).await,
+            "the door host under the ws scheme is not the door"
+        );
+
+        server.abort();
+        let _ = server.await;
     }
 
     async fn handler_receives_message_with_limit(limit: usize, size: usize) -> bool {

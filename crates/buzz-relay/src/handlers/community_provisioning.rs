@@ -68,6 +68,11 @@ pub struct ProvisionCommunityResponse {
     pub owner_pubkey: Option<String>,
 }
 
+/// Provisioning refusal for a host that is a configured relay URL door. The
+/// operator endpoint maps it to 409 Conflict.
+pub(crate) const HOST_IS_RELAY_DOOR: &str =
+    "host reserved: it is a configured relay URL alias of the deployment community";
+
 pub(crate) fn validate_pubkey_hex(value: &str) -> Option<String> {
     let normalized = value.to_ascii_lowercase();
     (normalized.len() == 64 && normalized.chars().all(|c| c.is_ascii_hexdigit()))
@@ -266,6 +271,14 @@ pub async fn provision_community(
     }
 
     validate_host(&request.host)?;
+
+    // A relay URL door (BUZZ_RELAY_URL_ALIASES) is already an address of the
+    // deployment community. A `communities` row for it would silently win
+    // over the door (the exact lookup runs first), so refuse it — the relay
+    // also refuses to boot when such a row exists.
+    if state.config.relay_doors.is_door(&request.host) {
+        return Err(HOST_IS_RELAY_DOOR.to_string());
+    }
 
     let initial_owner = request
         .initial_owner_pubkey

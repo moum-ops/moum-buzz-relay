@@ -182,7 +182,11 @@ pub async fn provision_community(
         Err(msg) if msg.starts_with("actor not authorized") => {
             Err(api_error(StatusCode::FORBIDDEN, &msg))
         }
-        Err(msg) if msg == "community already exists" || msg.starts_with("limit_reached:") => {
+        Err(msg)
+            if msg == "community already exists"
+                || msg.starts_with("limit_reached:")
+                || msg == crate::handlers::community_provisioning::HOST_IS_RELAY_DOOR =>
+        {
             Err(api_error(StatusCode::CONFLICT, &msg))
         }
         Err(msg)
@@ -219,6 +223,9 @@ pub async fn archive_community(
     })?;
     let normalized_host = normalize_candidate_host(&request.host)
         .map_err(|msg| api_error(StatusCode::BAD_REQUEST, &msg))?;
+    // Canonical on purpose: the deployment community is keyed by the RELAY_URL
+    // authority. A relay URL door is not a community row, so archiving it by
+    // door host finds nothing (404) rather than archiving the deployment.
     let deployment_host = buzz_core::tenant::relay_url_authority(&state.config.relay_url);
     if normalized_host == deployment_host {
         return Err(api_error(
@@ -493,10 +500,14 @@ pub async fn community_availability(
         .await
         .map_err(|e| internal_error(&format!("check community availability: {e}")))?;
 
+    // A relay URL door is an address of the deployment community, so it is
+    // never available for a new community (provisioning refuses it with 409).
+    let is_door = state.config.relay_doors.is_door(&normalized_host);
+
     Ok(Json(serde_json::json!({
         "host": query.host,
         "normalized_host": normalized_host,
-        "available": existing.is_none(),
+        "available": existing.is_none() && !is_door,
         "community_id": existing.map(|record| record.id.to_string()),
     })))
 }
@@ -574,7 +585,15 @@ mod tests {
     }
 
     async fn operator_test_state(operator_keys: &[Keys]) -> Option<Arc<AppState>> {
+        operator_test_state_with_doors(operator_keys, crate::tenant::RelayDoors::default()).await
+    }
+
+    async fn operator_test_state_with_doors(
+        operator_keys: &[Keys],
+        relay_doors: crate::tenant::RelayDoors,
+    ) -> Option<Arc<AppState>> {
         let mut config = crate::config::Config::from_env().ok()?;
+        config.relay_doors = relay_doors;
         config.database_url = TEST_DB_URL.to_string();
         config.redis_url = "redis://127.0.0.1:1".to_string();
         config.relay_url = "wss://tenant.example".to_string();
@@ -804,6 +823,59 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let json = read_json(response).await;
         assert_eq!(json.get("available").and_then(Value::as_bool), Some(true));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn relay_url_door_host_cannot_be_provisioned_or_reported_available() {
+        let operator = Keys::generate();
+        let owner = Keys::generate();
+        let door = format!("door-{}.example", Uuid::new_v4().simple());
+        let doors = crate::config::parse_relay_url_aliases(
+            "wss://tenant.example",
+            &format!("wss://{door}"),
+        )
+        .expect("valid door");
+        // Deliberately not the silent early-return used above: with
+        // --ignored, a missing Postgres must fail this test, not pass it.
+        let state = operator_test_state_with_doors(std::slice::from_ref(&operator), doors)
+            .await
+            .expect("requires reachable Postgres at TEST_DB_URL");
+
+        let response = provision_community(state.clone(), &operator, &door, &owner).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let json = read_json(response).await;
+        assert_eq!(
+            json["error"].as_str(),
+            Some(crate::handlers::community_provisioning::HOST_IS_RELAY_DOOR)
+        );
+        assert!(
+            state
+                .db
+                .lookup_community_by_host_for_management(&door)
+                .await
+                .expect("lookup")
+                .is_none(),
+            "no community row may be created for a door host"
+        );
+
+        let query = format!("host={door}");
+        let url = format!("http://{INGRESS_HOST}/operator/communities/availability?{query}");
+        let auth = nip98_auth_header(&operator, &url, "GET", None);
+        let response = build_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/operator/communities/availability?{query}"))
+                    .header(header::HOST, INGRESS_HOST)
+                    .header(header::AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let json = read_json(response).await;
+        assert_eq!(json.get("available").and_then(Value::as_bool), Some(false));
     }
 
     #[tokio::test]

@@ -163,7 +163,7 @@ impl FromRequestParts<Arc<AppState>> for AuthenticatedUpload {
             .get(header::HOST)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let tenant = crate::tenant::bind_community(&state.db, raw_host)
+        let tenant = crate::tenant::bind_community(&state.db, raw_host, &state.config.relay_doors)
             .await
             .map_err(|_| MediaError::NotFound)?;
 
@@ -436,11 +436,7 @@ pub async fn upload_blob(
             }
         })??;
 
-    rewrite_descriptor_urls_for_tenant(
-        &mut descriptor,
-        &state.config.relay_url,
-        auth.tenant.host(),
-    );
+    rewrite_descriptor_urls_for_tenant(&mut descriptor, &state.config.relay_url, &auth.tenant);
 
     // Normalize MIME to a known set to bound label cardinality.
     let mime_label = match descriptor.mime_type.as_str() {
@@ -482,23 +478,26 @@ pub async fn upload_blob(
     Ok(Json(descriptor))
 }
 
-pub(crate) fn media_base_url_for_tenant(config_relay_url: &str, tenant_host: &str) -> String {
-    let scheme = if config_relay_url.trim_start().starts_with("wss://")
-        || config_relay_url.trim_start().starts_with("https://")
-    {
+/// Media base URL for the bound tenant: the tenant's (arrival) host with the
+/// deployment scheme, or the door's own scheme when the tenant was bound
+/// through a relay URL door ([`TenantContext::is_secure`]).
+pub(crate) fn media_base_url_for_tenant(config_relay_url: &str, tenant: &TenantContext) -> String {
+    let deployment_secure = config_relay_url.trim_start().starts_with("wss://")
+        || config_relay_url.trim_start().starts_with("https://");
+    let scheme = if tenant.is_secure(deployment_secure) {
         "https"
     } else {
         "http"
     };
-    format!("{scheme}://{tenant_host}/media")
+    format!("{scheme}://{}/media", tenant.host())
 }
 
 fn rewrite_descriptor_urls_for_tenant(
     descriptor: &mut BlobDescriptor,
     config_relay_url: &str,
-    tenant_host: &str,
+    tenant: &TenantContext,
 ) {
-    let base = media_base_url_for_tenant(config_relay_url, tenant_host);
+    let base = media_base_url_for_tenant(config_relay_url, tenant);
     let ext = descriptor
         .url
         .rsplit_once('.')
@@ -519,7 +518,7 @@ async fn bind_media_read_tenant(
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    crate::tenant::bind_community(&state.db, raw_host)
+    crate::tenant::bind_community(&state.db, raw_host, &state.config.relay_doors)
         .await
         .map_err(|_| MediaError::NotFound)
 }
@@ -1437,15 +1436,53 @@ mod tests {
         assert!(validate_media_path(&format!("{VALID_HASH}.png.metadata")).is_err());
     }
 
+    fn resolved_tenant(host: &str) -> TenantContext {
+        TenantContext::resolved(
+            buzz_core::CommunityId::from_uuid(Uuid::from_u128(0x7E57)),
+            host,
+        )
+    }
+
+    fn door_tenant(host: &str, secure: bool) -> TenantContext {
+        TenantContext::resolved_via_door(
+            buzz_core::CommunityId::from_uuid(Uuid::from_u128(0x7E57)),
+            host,
+            secure,
+        )
+    }
+
     #[test]
     fn media_base_url_for_tenant_uses_tenant_host_and_http_scheme() {
         assert_eq!(
-            media_base_url_for_tenant("wss://config.example", "tenant-b.example"),
+            media_base_url_for_tenant("wss://config.example", &resolved_tenant("tenant-b.example")),
             "https://tenant-b.example/media"
         );
         assert_eq!(
-            media_base_url_for_tenant("ws://config.example", "localhost:3100"),
+            media_base_url_for_tenant("ws://config.example", &resolved_tenant("localhost:3100")),
             "http://localhost:3100/media"
+        );
+    }
+
+    #[test]
+    fn media_base_url_for_tenant_uses_the_door_scheme_per_door() {
+        let canonical = "ws://buzz-relay.ai-ops-system.svc.cluster.local:3000";
+        assert_eq!(
+            media_base_url_for_tenant(canonical, &door_tenant("buzz.moum.internal", true)),
+            "https://buzz.moum.internal/media",
+            "a wss door gets https media on a ws deployment"
+        );
+        assert_eq!(
+            media_base_url_for_tenant(
+                canonical,
+                &resolved_tenant("buzz-relay.ai-ops-system.svc.cluster.local:3000")
+            ),
+            "http://buzz-relay.ai-ops-system.svc.cluster.local:3000/media",
+            "the canonical binding keeps the deployment scheme"
+        );
+        assert_eq!(
+            media_base_url_for_tenant("wss://config.example", &door_tenant("door.lan:8080", false)),
+            "http://door.lan:8080/media",
+            "a ws door gets http media on a wss deployment"
         );
     }
 
@@ -1467,7 +1504,7 @@ mod tests {
         rewrite_descriptor_urls_for_tenant(
             &mut descriptor,
             "wss://primary.example",
-            "tenant-b.example",
+            &resolved_tenant("tenant-b.example"),
         );
 
         assert_eq!(
@@ -1477,6 +1514,63 @@ mod tests {
         assert_eq!(
             descriptor.thumb,
             Some(format!("https://tenant-b.example/media/{hash}.thumb.jpg"))
+        );
+    }
+
+    #[test]
+    fn rewrite_descriptor_urls_for_door_tenant_names_the_door_origin() {
+        // An upload through the wss door on a ws:// deployment must hand back
+        // an https door URL: that is the base ingest later validates imeta
+        // against for events arriving on the same door.
+        let hash = "b".repeat(64);
+        let mut descriptor = BlobDescriptor {
+            url: format!("http://buzz-relay.ai-ops-system.svc.cluster.local:3000/media/{hash}.png"),
+            sha256: hash.clone(),
+            size: 7,
+            mime_type: "image/png".to_string(),
+            uploaded: 1700000000,
+            dim: None,
+            blurhash: None,
+            thumb: Some(format!(
+                "http://buzz-relay.ai-ops-system.svc.cluster.local:3000/media/{hash}.thumb.jpg"
+            )),
+            duration: None,
+        };
+
+        rewrite_descriptor_urls_for_tenant(
+            &mut descriptor,
+            "ws://buzz-relay.ai-ops-system.svc.cluster.local:3000",
+            &door_tenant("buzz.moum.internal", true),
+        );
+
+        assert_eq!(
+            descriptor.url,
+            format!("https://buzz.moum.internal/media/{hash}.png")
+        );
+        assert_eq!(
+            descriptor.thumb,
+            Some(format!("https://buzz.moum.internal/media/{hash}.thumb.jpg"))
+        );
+        let base = media_base_url_for_tenant(
+            "ws://buzz-relay.ai-ops-system.svc.cluster.local:3000",
+            &door_tenant("buzz.moum.internal", true),
+        );
+        let imeta = vec![vec![
+            "imeta".to_string(),
+            format!("url {}", descriptor.url),
+            "m image/png".to_string(),
+            format!("x {hash}"),
+            "size 7".to_string(),
+        ]];
+        crate::api::validate_imeta_tags(&imeta, &base)
+            .expect("door-issued imeta validates against the same door's base");
+        let canonical_base = media_base_url_for_tenant(
+            "ws://buzz-relay.ai-ops-system.svc.cluster.local:3000",
+            &resolved_tenant("buzz-relay.ai-ops-system.svc.cluster.local:3000"),
+        );
+        assert!(
+            crate::api::validate_imeta_tags(&imeta, &canonical_base).is_err(),
+            "door media is per door: the canonical binding rejects a door imeta URL"
         );
     }
 

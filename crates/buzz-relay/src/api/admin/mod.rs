@@ -378,9 +378,10 @@ async fn feedback_attachment(
     // Resolve the tenant from server-owned feedback provenance, then assert the
     // resolved row still agrees with the feedback FK. Client input never names
     // a community, host, object key, extension, or upstream URL.
-    let tenant = crate::tenant::bind_community(&state.db, community_host)
-        .await
-        .map_err(|_| ApiError::not_found())?;
+    let tenant =
+        crate::tenant::bind_community(&state.db, community_host, &state.config.relay_doors)
+            .await
+            .map_err(|_| ApiError::not_found())?;
     if tenant.community().as_uuid() != &community_id {
         tracing::warn!(
             feedback_id = %feedback.id,
@@ -534,9 +535,13 @@ async fn resolve_report(
     };
 
     // Bind tenant from server-owned report provenance (never from client input).
-    let tenant = crate::tenant::bind_community(&state.db, &report_detail.report.community_host)
-        .await
-        .map_err(|_| ApiError::internal())?;
+    let tenant = crate::tenant::bind_community(
+        &state.db,
+        &report_detail.report.community_host,
+        &state.config.relay_doors,
+    )
+    .await
+    .map_err(|_| ApiError::internal())?;
 
     match body.action.as_str() {
         "dismiss" | "escalate" => {
@@ -708,9 +713,13 @@ async fn reopen_report(
         .ok_or_else(ApiError::not_found)?;
 
     // Bind tenant from server-owned report provenance (never from client input).
-    let tenant = crate::tenant::bind_community(&state.db, &report_detail.report.community_host)
-        .await
-        .map_err(|_| ApiError::internal())?;
+    let tenant = crate::tenant::bind_community(
+        &state.db,
+        &report_detail.report.community_host,
+        &state.config.relay_doors,
+    )
+    .await
+    .map_err(|_| ApiError::internal())?;
 
     let actor_pubkey: Vec<u8> = principal.pubkey.to_vec();
     let actor_role_str = admin_role_str(principal.role);
@@ -792,9 +801,13 @@ async fn cancel_report(
         .ok_or_else(ApiError::not_found)?;
 
     // Bind tenant from server-owned report provenance (never from client input).
-    let tenant = crate::tenant::bind_community(&state.db, &report_detail.report.community_host)
-        .await
-        .map_err(|_| ApiError::internal())?;
+    let tenant = crate::tenant::bind_community(
+        &state.db,
+        &report_detail.report.community_host,
+        &state.config.relay_doors,
+    )
+    .await
+    .map_err(|_| ApiError::internal())?;
 
     let cancelled = state
         .db

@@ -36,7 +36,7 @@ pub async fn nostr_nip05(
         .unwrap_or("");
     let json = match (
         params.name,
-        crate::tenant::bind_community(&state.db, raw_host).await,
+        crate::tenant::bind_community(&state.db, raw_host, &state.config.relay_doors).await,
     ) {
         (Some(n), Ok(tenant)) => {
             let name = n.to_lowercase();
@@ -51,8 +51,7 @@ pub async fn nostr_nip05(
             {
                 Ok(Some(user)) => {
                     let hex_pubkey = hex::encode(&user.pubkey);
-                    let relay_url =
-                        relay_url_for_tenant_host(&state.config.relay_url, tenant.host());
+                    let relay_url = relay_url_for_tenant_host(&state.config.relay_url, &tenant);
                     serde_json::json!({
                         "names": { (name): hex_pubkey.clone() },
                         "relays": { (hex_pubkey): [relay_url] }
@@ -101,14 +100,18 @@ pub(crate) fn canonicalize_nip05(raw: &str, expected_host_or_url: &str) -> Resul
 /// Build the relay URL advertised in the NIP-05 `relays` map for the bound
 /// tenant. Preserve the deployment scheme from config, but never the configured
 /// host: in a host-per-community deployment the request tenant host is the
-/// relay identity clients must follow back.
-pub(crate) fn relay_url_for_tenant_host(config_relay_url: &str, tenant_host: &str) -> String {
-    let scheme = if config_relay_url.trim_start().starts_with("wss://") {
+/// relay identity clients must follow back. A tenant bound through a relay URL
+/// door advertises that door with its own scheme.
+pub(crate) fn relay_url_for_tenant_host(
+    config_relay_url: &str,
+    tenant: &buzz_core::TenantContext,
+) -> String {
+    let scheme = if tenant.is_secure(config_relay_url.trim_start().starts_with("wss://")) {
         "wss"
     } else {
         "ws"
     };
-    format!("{scheme}://{tenant_host}")
+    format!("{scheme}://{}", tenant.host())
 }
 
 /// Extract the domain (host) from a URL string.
@@ -140,15 +143,40 @@ mod tests {
         assert!(canonicalize_nip05("alice@config.example", "tenant-b.example").is_err());
     }
 
+    fn community() -> buzz_core::CommunityId {
+        buzz_core::CommunityId::from_uuid(uuid::Uuid::from_u128(0x0505))
+    }
+
     #[test]
     fn relay_url_for_tenant_host_uses_config_scheme_but_tenant_host() {
         assert_eq!(
-            relay_url_for_tenant_host("wss://config.example", "tenant-b.example"),
+            relay_url_for_tenant_host(
+                "wss://config.example",
+                &buzz_core::TenantContext::resolved(community(), "tenant-b.example")
+            ),
             "wss://tenant-b.example"
         );
         assert_eq!(
-            relay_url_for_tenant_host("ws://config.example", "localhost:3100"),
+            relay_url_for_tenant_host(
+                "ws://config.example",
+                &buzz_core::TenantContext::resolved(community(), "localhost:3100")
+            ),
             "ws://localhost:3100"
+        );
+    }
+
+    #[test]
+    fn relay_url_for_tenant_host_advertises_the_door_with_its_own_scheme() {
+        assert_eq!(
+            relay_url_for_tenant_host(
+                "ws://buzz-relay.ai-ops-system.svc.cluster.local:3000",
+                &buzz_core::TenantContext::resolved_via_door(
+                    community(),
+                    "buzz.moum.internal",
+                    true
+                )
+            ),
+            "wss://buzz.moum.internal"
         );
     }
 }

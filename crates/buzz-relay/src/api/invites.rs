@@ -237,7 +237,7 @@ async fn authenticate(
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let tenant = crate::tenant::bind_community(&state.db, raw_host)
+    let tenant = crate::tenant::bind_community(&state.db, raw_host, &state.config.relay_doors)
         .await
         .map_err(|_| {
             api_error(
@@ -323,14 +323,6 @@ pub async fn mint_invite(
         .await
         .map_err(map_mint_error)?;
 
-    // Same TLS-posture logic as nip98_expected_url: wss deployments get an
-    // https landing page URL, ws dev/test deployments get http.
-    let scheme = if state.config.relay_url.trim_start().starts_with("wss://") {
-        "https"
-    } else {
-        "http"
-    };
-
     tracing::info!(
         community = %tenant.community(),
         minted_by = %sender_hex,
@@ -348,8 +340,30 @@ pub async fn mint_invite(
         "expires_at": expires_at_unix,
         "max_uses": invite.max_uses,
         "uses_remaining": invite.uses_remaining,
-        "url": format!("{scheme}://{}/invite/{}", tenant.host(), invite.code),
+        "url": invite_url_for_tenant(&state.config.relay_url, &tenant, &invite.code),
     })))
+}
+
+/// Build the shareable invite landing-page URL for `code` on the bound tenant.
+///
+/// Same TLS-posture logic as [`bridge::nip98_expected_url`]: wss deployments
+/// get an https landing page URL, ws dev/test deployments get http, and an
+/// invite minted through a relay URL door (`BUZZ_RELAY_URL_ALIASES`) uses that
+/// door's own scheme ([`buzz_core::TenantContext::is_secure`]) — a browser on
+/// the `wss://` door must be handed an `https://` link even when the
+/// deployment's canonical `RELAY_URL` is `ws://`. The host is always the
+/// tenant's arrival host, never the configured one.
+pub(crate) fn invite_url_for_tenant(
+    config_relay_url: &str,
+    tenant: &buzz_core::TenantContext,
+    code: &str,
+) -> String {
+    let scheme = if tenant.is_secure(config_relay_url.trim_start().starts_with("wss://")) {
+        "https"
+    } else {
+        "http"
+    };
+    format!("{scheme}://{}/invite/{code}", tenant.host())
 }
 
 /// Claim an invite code — `POST /api/invites/claim`, NIP-98 signed by the
@@ -589,6 +603,61 @@ mod tests {
             .max_capacity(capacity)
             .time_to_live(ttl)
             .build()
+    }
+
+    const DOOR_CANONICAL_URL: &str = "ws://buzz-relay.ai-ops-system.svc.cluster.local:3000";
+
+    fn door_community() -> buzz_core::CommunityId {
+        buzz_core::CommunityId::from_uuid(Uuid::from_u128(0x17ed_00e0))
+    }
+
+    #[test]
+    fn invite_url_on_a_wss_door_of_a_ws_deployment_is_https_on_the_door() {
+        // The browser path: the canonical RELAY_URL is ws://, the invite is
+        // minted through the wss:// door, so the link must be https:// on the
+        // door host (not http://, and not the canonical host).
+        let door = buzz_core::TenantContext::resolved_via_door(
+            door_community(),
+            "buzz.moum.internal",
+            true,
+        );
+        assert_eq!(
+            super::invite_url_for_tenant(DOOR_CANONICAL_URL, &door, "v2.abc"),
+            "https://buzz.moum.internal/invite/v2.abc"
+        );
+    }
+
+    #[test]
+    fn invite_url_on_the_canonical_binding_keeps_the_relay_url_scheme() {
+        // Control, same helper: the canonical binding of the same community is
+        // byte-identical to upstream — http:// on the ws:// deployment's host.
+        let canonical = buzz_core::TenantContext::resolved(
+            door_community(),
+            "buzz-relay.ai-ops-system.svc.cluster.local:3000",
+        );
+        assert_eq!(
+            super::invite_url_for_tenant(DOOR_CANONICAL_URL, &canonical, "v2.abc"),
+            "http://buzz-relay.ai-ops-system.svc.cluster.local:3000/invite/v2.abc"
+        );
+        // And a wss:// deployment's canonical binding stays https://.
+        let secure = buzz_core::TenantContext::resolved(door_community(), "relay.example");
+        assert_eq!(
+            super::invite_url_for_tenant("wss://relay.example", &secure, "c1"),
+            "https://relay.example/invite/c1"
+        );
+    }
+
+    #[test]
+    fn invite_url_on_a_ws_door_of_a_wss_deployment_is_http() {
+        // The door's own scheme wins in the other direction too: a plain ws://
+        // door on a wss:// deployment must not advertise https:// (nothing
+        // terminates TLS on that door).
+        let ws_door =
+            buzz_core::TenantContext::resolved_via_door(door_community(), "door.lan:8080", false);
+        assert_eq!(
+            super::invite_url_for_tenant("wss://relay.example", &ws_door, "c2"),
+            "http://door.lan:8080/invite/c2"
+        );
     }
 
     #[test]

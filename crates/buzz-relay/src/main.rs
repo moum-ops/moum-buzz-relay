@@ -309,6 +309,45 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    // Relay URL doors (BUZZ_RELAY_URL_ALIASES) bind to the deployment community
+    // above, so they are refused at boot — never degraded to a warning — when
+    // that community is missing or a door host is already a `communities` row
+    // in any lifecycle state (an active row would silently win over the door,
+    // and an archived one could be unarchived into that position later).
+    // Seeding and owner bootstrap stay keyed by the canonical RELAY_URL
+    // authority on purpose: the doors are extra addresses of that one
+    // community, never communities of their own.
+    if !config.relay_doors.is_empty() {
+        if deployment_community.is_none() {
+            return Err(anyhow::anyhow!(
+                "BUZZ_RELAY_URL_ALIASES is set but the deployment community for RELAY_URL ({:?}) could not be ensured; refusing to start",
+                config.relay_url
+            ));
+        }
+        for door in config.relay_doors.door_hosts() {
+            match db.lookup_community_by_host_for_management(door).await {
+                Ok(None) => {}
+                Ok(Some(record)) => {
+                    return Err(anyhow::anyhow!(
+                        "BUZZ_RELAY_URL_ALIASES door {door:?} collides with existing community {} (host {:?}); refusing to start",
+                        record.id,
+                        record.host
+                    ));
+                }
+                Err(e) => {
+                    return Err(anyhow::anyhow!(
+                        "BUZZ_RELAY_URL_ALIASES door {door:?} collision check failed: {e}; refusing to start"
+                    ));
+                }
+            }
+        }
+        info!(
+            canonical = %config.relay_doors.canonical(),
+            doors = ?config.relay_doors.door_urls(),
+            "Relay URL alias doors installed"
+        );
+    }
+
     // NIP-43: migrate any existing pubkey_allowlist entries to relay_members.
     // Idempotent — safe to run every startup. Must run before bootstrap_owner
     // so that existing allowlist users become relay members before the owner
@@ -605,6 +644,7 @@ async fn main() -> anyhow::Result<()> {
             let tenant = match buzz_relay::tenant::bind_deployment_community(
                 &reconcile_state.db,
                 &reconcile_state.config.relay_url,
+                &reconcile_state.config.relay_doors,
             )
             .await
             {

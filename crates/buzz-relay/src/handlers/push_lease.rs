@@ -486,7 +486,7 @@ pub async fn accept(
     )
     .map_err(|_| "invalid encrypted content".to_string())?;
     let body = parse_plaintext(&plaintext, MAX_PLAINTEXT)?;
-    let origin = canonical_origin(&state.config.relay_url, tenant.host())?;
+    let origin = canonical_origin(&state.config.relay_url, tenant)?;
     let author_hex = event.pubkey.to_hex();
     let limits = LeaseLimits {
         expected_origin: &origin,
@@ -568,14 +568,23 @@ fn class_rank(_: &str) -> u8 {
     1
 }
 
-fn canonical_origin(relay_url: &str, host: &str) -> Result<String, String> {
-    let scheme = if relay_url.starts_with("wss://") {
-        "wss"
+/// The lease origin for the bound tenant: its (arrival) host with the
+/// deployment scheme, or the door's own scheme for a tenant bound through a
+/// relay URL door ([`buzz_core::TenantContext::is_secure`]).
+fn canonical_origin(relay_url: &str, tenant: &buzz_core::TenantContext) -> Result<String, String> {
+    let deployment_secure = if relay_url.starts_with("wss://") {
+        true
     } else if relay_url.starts_with("ws://") {
-        "ws"
+        false
     } else {
         return Err("invalid relay URL".to_string());
     };
+    let scheme = if tenant.is_secure(deployment_secure) {
+        "wss"
+    } else {
+        "ws"
+    };
+    let host = tenant.host();
     if host.is_empty() {
         return Err("invalid tenant host".to_string());
     }
@@ -734,14 +743,40 @@ mod tests {
     #[test]
     fn canonical_origin_preserves_server_resolved_authority() {
         assert_eq!(
-            canonical_origin("wss://relay.example", "tenant.example:8443").unwrap(),
+            canonical_origin("wss://relay.example", &resolved("tenant.example:8443")).unwrap(),
             "wss://tenant.example:8443"
         );
         assert_eq!(
-            canonical_origin("ws://relay.example", "[::1]:3000").unwrap(),
+            canonical_origin("ws://relay.example", &resolved("[::1]:3000")).unwrap(),
             "ws://[::1]:3000"
         );
-        assert!(canonical_origin("https://relay.example", "tenant.example").is_err());
-        assert!(canonical_origin("wss://relay.example", "").is_err());
+        assert!(canonical_origin("https://relay.example", &resolved("tenant.example")).is_err());
+        assert!(canonical_origin("wss://relay.example", &resolved("")).is_err());
+    }
+
+    fn resolved(host: &str) -> buzz_core::TenantContext {
+        buzz_core::TenantContext::resolved(
+            buzz_core::CommunityId::from_uuid(uuid::Uuid::from_u128(0x9A5E)),
+            host,
+        )
+    }
+
+    #[test]
+    fn canonical_origin_uses_the_door_scheme_for_a_door_tenant() {
+        let door = buzz_core::TenantContext::resolved_via_door(
+            buzz_core::CommunityId::from_uuid(uuid::Uuid::from_u128(0x9A5E)),
+            "buzz.moum.internal",
+            true,
+        );
+        assert_eq!(
+            canonical_origin(
+                "ws://buzz-relay.ai-ops-system.svc.cluster.local:3000",
+                &door
+            )
+            .unwrap(),
+            "wss://buzz.moum.internal"
+        );
+        // A malformed deployment RELAY_URL still fails closed on a door.
+        assert!(canonical_origin("https://relay.example", &door).is_err());
     }
 }

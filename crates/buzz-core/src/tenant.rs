@@ -68,6 +68,12 @@ impl fmt::Display for CommunityId {
 pub struct TenantContext {
     community: CommunityId,
     host: String,
+    /// TLS posture of the relay URL *door* the request arrived through, when
+    /// it arrived through a configured relay URL alias rather than a
+    /// `communities.host` row. `None` (every [`TenantContext::resolved`]
+    /// context) means "use the deployment's `RELAY_URL` scheme", which is the
+    /// unchanged single-URL behaviour.
+    door_secure: Option<bool>,
 }
 
 impl TenantContext {
@@ -80,6 +86,29 @@ impl TenantContext {
         Self {
             community,
             host: host.into(),
+            door_secure: None,
+        }
+    }
+
+    /// Construct a context for a request that arrived on a configured relay
+    /// URL alias ("door") and was bound to the deployment community.
+    ///
+    /// Same fence as [`TenantContext::resolved`]: call this only from host
+    /// resolution. `arrival_host` is the normalized host the request actually
+    /// arrived on (the door, never the canonical host), so every URL a client
+    /// signs or is handed back — NIP-42 `relay`, NIP-98 `u`, media, invite,
+    /// NIP-05 — names the address it dialled. `secure` is the door's own
+    /// scheme (`wss://` → `true`, `ws://` → `false`), which replaces the
+    /// deployment-wide `RELAY_URL` scheme for this request only.
+    pub fn resolved_via_door(
+        community: CommunityId,
+        arrival_host: impl Into<String>,
+        secure: bool,
+    ) -> Self {
+        Self {
+            community,
+            host: arrival_host.into(),
+            door_secure: Some(secure),
         }
     }
 
@@ -94,6 +123,17 @@ impl TenantContext {
     /// the community from it downstream — the community is already fixed.
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    /// Whether URLs for this request use the secure scheme (`wss`/`https`).
+    ///
+    /// `deployment_default` is the posture derived from the deployment's
+    /// configured `RELAY_URL` (e.g. `relay_url.starts_with("wss://")`). A
+    /// context bound through a relay URL door overrides it with the door's own
+    /// scheme; every other context returns `deployment_default` unchanged.
+    #[must_use]
+    pub fn is_secure(&self, deployment_default: bool) -> bool {
+        self.door_secure.unwrap_or(deployment_default)
     }
 }
 
@@ -190,6 +230,40 @@ mod tests {
         let ctx = TenantContext::resolved(CommunityId::from_uuid(u), "relay.example");
         assert_eq!(ctx.community().as_uuid(), &u);
         assert_eq!(ctx.host(), "relay.example");
+    }
+
+    #[test]
+    fn resolved_context_follows_the_deployment_scheme() {
+        // The unchanged single-URL path: no door, so the deployment posture
+        // passes through untouched in both directions.
+        let ctx = TenantContext::resolved(CommunityId::from_uuid(Uuid::from_u128(1)), "relay");
+        assert!(ctx.is_secure(true));
+        assert!(!ctx.is_secure(false));
+    }
+
+    #[test]
+    fn door_context_overrides_the_deployment_scheme_with_its_own() {
+        let community = CommunityId::from_uuid(Uuid::from_u128(2));
+        let wss_door = TenantContext::resolved_via_door(community, "buzz.door.example", true);
+        assert!(wss_door.is_secure(false), "a wss door on a ws deployment");
+        assert!(wss_door.is_secure(true));
+        assert_eq!(wss_door.host(), "buzz.door.example");
+        assert_eq!(wss_door.community(), community);
+
+        let ws_door = TenantContext::resolved_via_door(community, "door.lan:8080", false);
+        assert!(!ws_door.is_secure(true), "a ws door on a wss deployment");
+        assert!(!ws_door.is_secure(false));
+    }
+
+    #[test]
+    fn door_and_resolved_contexts_are_distinct_values() {
+        // Same community and host, different binding path: not equal, so a
+        // door context can never be mistaken for a canonical one.
+        let community = CommunityId::from_uuid(Uuid::from_u128(3));
+        assert_ne!(
+            TenantContext::resolved(community, "h.example"),
+            TenantContext::resolved_via_door(community, "h.example", true),
+        );
     }
 
     #[test]

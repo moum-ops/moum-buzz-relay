@@ -197,7 +197,10 @@ impl ActionSink for RelayActionSink {
             // default community under N>1. Read the community's host back to
             // form a complete TenantContext (host is for labelling only — the
             // community is already fixed and is never re-derived from it). Fail
-            // closed if the community no longer maps to a host.
+            // closed if the community no longer maps to a host. Canonical on
+            // purpose: relay URL doors (BUZZ_RELAY_URL_ALIASES) are arrival
+            // addresses, and a workflow run has no arrival — its labels use the
+            // community's own `communities.host`.
             let host = state
                 .db
                 .lookup_community_host(community_id)

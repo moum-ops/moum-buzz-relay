@@ -128,7 +128,7 @@ impl axum::extract::FromRequestParts<Arc<AppState>> for GitAuth {
             .get(header::HOST)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let tenant = crate::tenant::bind_community(&state.db, raw_host)
+        let tenant = crate::tenant::bind_community(&state.db, raw_host, &state.config.relay_doors)
             .await
             .map_err(|_| (StatusCode::NOT_FOUND, "repository not found").into_response())?;
         let expected_url = git_expected_url(
@@ -330,13 +330,14 @@ fn enforce_git_ban_cascade(
 /// contributes the deployment scheme (`wss://` => `https://`, otherwise
 /// `http://`) so a request to community B cannot authenticate with a token
 /// signed for community A's URL just because the deployment has one global
-/// `relay_url`.
+/// `relay_url`. A tenant bound through a relay URL door uses the door's own
+/// scheme ([`TenantContext::is_secure`]).
 fn git_expected_url(
     config_relay_url: &str,
     tenant: &TenantContext,
     path_and_query: &str,
 ) -> Option<String> {
-    let scheme = if config_relay_url.trim_start().starts_with("wss://") {
+    let scheme = if tenant.is_secure(config_relay_url.trim_start().starts_with("wss://")) {
         "https"
     } else {
         "http"
@@ -3028,6 +3029,34 @@ mod track_c_tests {
             buzz_auth::nip98::verify_nip98_event(&event_json, &expected_for_a, "GET", None)
                 .expect("matching-host git NIP-98 token must verify");
         assert_eq!(pubkey, keys.public_key());
+    }
+
+    #[test]
+    fn git_expected_url_uses_the_door_scheme_for_a_door_tenant() {
+        let community = buzz_core::CommunityId::from_uuid(uuid::Uuid::from_u128(3));
+        let door = TenantContext::resolved_via_door(community, "buzz.moum.internal", true);
+        assert_eq!(
+            git_expected_url(
+                "ws://buzz-relay.ai-ops-system.svc.cluster.local:3000",
+                &door,
+                "/git/alice/repo/info/refs?service=git-upload-pack",
+            )
+            .as_deref(),
+            Some("https://buzz.moum.internal/git/alice/repo"),
+            "a wss door expects an https repo URL on a ws deployment"
+        );
+        let canonical =
+            TenantContext::resolved(community, "buzz-relay.ai-ops-system.svc.cluster.local:3000");
+        assert_eq!(
+            git_expected_url(
+                "ws://buzz-relay.ai-ops-system.svc.cluster.local:3000",
+                &canonical,
+                "/git/alice/repo/git-upload-pack",
+            )
+            .as_deref(),
+            Some("http://buzz-relay.ai-ops-system.svc.cluster.local:3000/git/alice/repo"),
+            "the canonical binding keeps the deployment scheme"
+        );
     }
 
     /// Split a pkt-line stream into `(len_prefix, payload)` frames, validating

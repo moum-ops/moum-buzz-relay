@@ -51,7 +51,7 @@ async fn authorize_workflow_read(
         .get(axum::http::header::HOST)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
-    let tenant = crate::tenant::bind_community(&state.db, raw_host)
+    let tenant = crate::tenant::bind_community(&state.db, raw_host, &state.config.relay_doors)
         .await
         .map_err(|_| {
             api_error(

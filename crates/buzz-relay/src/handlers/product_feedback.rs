@@ -28,7 +28,7 @@ pub async fn handle(
         .collect::<Vec<Vec<String>>>();
     if !imeta_tags.is_empty() {
         let media_base =
-            crate::api::media::media_base_url_for_tenant(&state.config.relay_url, tenant.host());
+            crate::api::media::media_base_url_for_tenant(&state.config.relay_url, tenant);
         crate::api::validate_imeta_tags(&imeta_tags, &media_base)?;
         crate::api::verify_imeta_blobs(tenant, &imeta_tags, &state.media_storage).await?;
     }

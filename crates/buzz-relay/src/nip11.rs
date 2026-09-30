@@ -236,17 +236,18 @@ fn push_descriptor(
     relay_url: &str,
     executor_key_id: &str,
     relay_keypair: &nostr::Keys,
-    tenant_host: Option<&str>,
+    tenant: Option<&buzz_core::TenantContext>,
 ) -> Option<serde_json::Value> {
-    let host = tenant_host?;
+    let tenant = tenant?;
     push_configured.then_some(())?;
-    let scheme = if relay_url.starts_with("wss://") {
+    // A tenant bound through a relay URL door advertises that door's scheme.
+    let scheme = if tenant.is_secure(relay_url.starts_with("wss://")) {
         "wss"
     } else {
         "ws"
     };
     Some(serde_json::json!({
-        "origin": format!("{scheme}://{host}"),
+        "origin": format!("{scheme}://{}", tenant.host()),
         "keys": [{
             "id": executor_key_id,
             "pubkey": relay_keypair.public_key().to_hex(),
@@ -293,11 +294,10 @@ pub(crate) async fn nip11_document(state: &crate::state::AppState, raw_host: &st
         admin_api.as_deref(),
         state.config.klipy.as_ref().map(|_| "klipy"),
     );
-    let tenant_host = if state.config.push_enabled {
-        crate::tenant::bind_community(&state.db, raw_host)
+    let tenant = if state.config.push_enabled {
+        crate::tenant::bind_community(&state.db, raw_host, &state.config.relay_doors)
             .await
             .ok()
-            .map(|tenant| tenant.host().to_owned())
     } else {
         None
     };
@@ -306,7 +306,7 @@ pub(crate) async fn nip11_document(state: &crate::state::AppState, raw_host: &st
         &state.config.relay_url,
         &state.config.push_executor_key_id,
         &state.relay_keypair,
-        tenant_host.as_deref(),
+        tenant.as_ref(),
     ) {
         info.supported_extensions
             .get_or_insert_default()
@@ -326,7 +326,7 @@ pub(crate) async fn nip11_document(state: &crate::state::AppState, raw_host: &st
 /// `None` (no `icon` field): NIP-11 is intentionally served to unmapped hosts
 /// too, and an icon lookup failure must not break that.
 async fn workspace_icon_for_host(state: &crate::state::AppState, raw_host: &str) -> Option<String> {
-    let tenant = crate::tenant::bind_community(&state.db, raw_host)
+    let tenant = crate::tenant::bind_community(&state.db, raw_host, &state.config.relay_doors)
         .await
         .ok()?;
     state
@@ -406,17 +406,38 @@ mod tests {
     #[test]
     fn push_descriptor_is_gated_by_gateway_configuration_and_tenant_binding() {
         let keys = nostr::Keys::generate();
-        assert!(
-            push_descriptor(false, "ws://relay", "key", &keys, Some("tenant.example")).is_none()
+        let tenant = buzz_core::TenantContext::resolved(
+            buzz_core::CommunityId::from_uuid(uuid::Uuid::from_u128(0x11)),
+            "tenant.example",
         );
+        assert!(push_descriptor(false, "ws://relay", "key", &keys, Some(&tenant)).is_none());
         assert!(push_descriptor(true, "ws://relay", "key", &keys, None).is_none());
-        let descriptor = push_descriptor(true, "ws://relay", "key", &keys, Some("tenant.example"))
+        let descriptor = push_descriptor(true, "ws://relay", "key", &keys, Some(&tenant))
             .expect("configured push descriptor");
         assert_eq!(descriptor["origin"], "ws://tenant.example");
         assert_eq!(
             descriptor["push_kinds"],
             serde_json::json!(crate::handlers::push_lease::PUSH_KINDS)
         );
+    }
+
+    #[test]
+    fn push_descriptor_origin_uses_the_door_scheme_for_a_door_tenant() {
+        let keys = nostr::Keys::generate();
+        let door = buzz_core::TenantContext::resolved_via_door(
+            buzz_core::CommunityId::from_uuid(uuid::Uuid::from_u128(0x11)),
+            "buzz.moum.internal",
+            true,
+        );
+        let descriptor = push_descriptor(
+            true,
+            "ws://buzz-relay.ai-ops-system.svc.cluster.local:3000",
+            "key",
+            &keys,
+            Some(&door),
+        )
+        .expect("configured push descriptor");
+        assert_eq!(descriptor["origin"], "wss://buzz.moum.internal");
     }
 
     #[test]

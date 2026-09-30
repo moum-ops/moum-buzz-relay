@@ -211,12 +211,16 @@ async fn check_nip98_replay_with_guard(
 /// pass and the relay would proceed against the wrong tenant's auth context),
 /// and (b) reject every legitimate request whose community host isn't the
 /// single configured one. Substituting `tenant.host()` closes both directions.
+///
+/// A tenant bound through a relay URL door (`BUZZ_RELAY_URL_ALIASES`) carries
+/// the door's own scheme, which replaces the `config_relay_url` posture for
+/// that request only ([`TenantContext::is_secure`]).
 pub(crate) fn nip98_expected_url(
     config_relay_url: &str,
     tenant: &TenantContext,
     path: &str,
 ) -> String {
-    let scheme = if config_relay_url.trim_start().starts_with("wss://") {
+    let scheme = if tenant.is_secure(config_relay_url.trim_start().starts_with("wss://")) {
         "https"
     } else {
         "http"
@@ -241,8 +245,12 @@ pub(crate) fn nip98_expected_url(
 /// `wss://` deployments stay `wss://` and `ws://` dev/test stays `ws://`.
 /// Path is empty — clients put the bare WS origin (`ws://host[:port]`) in the
 /// `relay` tag, matching how `EventBuilder::auth` accepts a [`nostr::RelayUrl`].
+///
+/// A connection bound through a relay URL door expects that door's own scheme
+/// ([`TenantContext::is_secure`]), so `wss://door` and `ws://canonical` each
+/// accept only the tag signed for the URL the client dialled.
 pub(crate) fn nip42_expected_relay_url(config_relay_url: &str, tenant: &TenantContext) -> String {
-    let scheme = if config_relay_url.trim_start().starts_with("wss://") {
+    let scheme = if tenant.is_secure(config_relay_url.trim_start().starts_with("wss://")) {
         "wss"
     } else {
         "ws"
@@ -732,7 +740,7 @@ pub async fn submit_event(
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let tenant = crate::tenant::bind_community(&state.db, raw_host)
+    let tenant = crate::tenant::bind_community(&state.db, raw_host, &state.config.relay_doors)
         .await
         .map_err(|_| {
             api_error(
@@ -1021,7 +1029,7 @@ pub async fn query_events(
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let tenant = crate::tenant::bind_community(&state.db, raw_host)
+    let tenant = crate::tenant::bind_community(&state.db, raw_host, &state.config.relay_doors)
         .await
         .map_err(|_| {
             api_error(
@@ -1564,7 +1572,7 @@ pub async fn count_events(
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let tenant = crate::tenant::bind_community(&state.db, raw_host)
+    let tenant = crate::tenant::bind_community(&state.db, raw_host, &state.config.relay_doors)
         .await
         .map_err(|_| {
             api_error(
@@ -2084,7 +2092,7 @@ pub async fn workflow_webhook(
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let tenant = crate::tenant::bind_community(&state.db, raw_host)
+    let tenant = crate::tenant::bind_community(&state.db, raw_host, &state.config.relay_doors)
         .await
         .map_err(|_| not_found("workflow not found"))?;
     let community_id = tenant.community();
@@ -2360,7 +2368,7 @@ async fn authorize_moderation_read(
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let tenant = crate::tenant::bind_community(&state.db, raw_host)
+    let tenant = crate::tenant::bind_community(&state.db, raw_host, &state.config.relay_doors)
         .await
         .map_err(|_| {
             api_error(
@@ -3290,6 +3298,160 @@ mod tests {
             nip42_expected_relay_url("ws://config.example", &tenant),
             "ws://host-a.example:3100",
             "ws:// dev config → ws:// URL"
+        );
+    }
+
+    // ── Relay URL doors (BUZZ_RELAY_URL_ALIASES): gate 2 per door ──────────
+    //
+    // The canonical binding is ws://…:3000 (RELAY_URL); the door is a wss://
+    // alias of the same community. Each binding must accept exactly the URL
+    // its clients dial and sign, and refuse the other one. The tenants below
+    // come from the real `crate::tenant::bind_community` seam, not a
+    // hand-built context, so the tests cover binding → expected URL → verify.
+
+    const DOOR_CANONICAL_URL: &str = "ws://buzz-relay.ai-ops-system.svc.cluster.local:3000";
+    const DOOR_CANONICAL_HOST: &str = "buzz-relay.ai-ops-system.svc.cluster.local:3000";
+
+    struct DeploymentOnlyResolver(buzz_core::CommunityId);
+
+    impl crate::tenant::HostResolver for DeploymentOnlyResolver {
+        type Error = &'static str;
+        async fn resolve_host(
+            &self,
+            normalized_host: &str,
+        ) -> Result<Option<buzz_core::CommunityId>, Self::Error> {
+            Ok((normalized_host == DOOR_CANONICAL_HOST).then_some(self.0))
+        }
+    }
+
+    /// (canonical-bound tenant, door-bound tenant) of one community.
+    async fn door_and_canonical_tenants() -> (TenantContext, TenantContext) {
+        let resolver =
+            DeploymentOnlyResolver(buzz_core::CommunityId::from_uuid(uuid::Uuid::new_v4()));
+        let doors =
+            crate::config::parse_relay_url_aliases(DOOR_CANONICAL_URL, "wss://buzz.moum.internal")
+                .expect("valid door");
+        let canonical = crate::tenant::bind_community(&resolver, DOOR_CANONICAL_HOST, &doors)
+            .await
+            .expect("canonical binds");
+        let door = crate::tenant::bind_community(&resolver, "buzz.moum.internal:443", &doors)
+            .await
+            .expect("door binds");
+        assert_eq!(canonical.community(), door.community(), "one community");
+        (canonical, door)
+    }
+
+    #[tokio::test]
+    async fn nip42_expected_relay_url_is_per_door() {
+        let (canonical, door) = door_and_canonical_tenants().await;
+        assert_eq!(
+            nip42_expected_relay_url(DOOR_CANONICAL_URL, &door),
+            "wss://buzz.moum.internal"
+        );
+        assert_eq!(
+            nip42_expected_relay_url(DOOR_CANONICAL_URL, &canonical),
+            DOOR_CANONICAL_URL,
+            "the canonical binding keeps the RELAY_URL scheme and authority"
+        );
+    }
+
+    #[tokio::test]
+    async fn nip42_door_tag_verifies_on_the_door_and_only_there() {
+        let (canonical, door) = door_and_canonical_tenants().await;
+        let challenge = "door-challenge";
+        let door_expected = nip42_expected_relay_url(DOOR_CANONICAL_URL, &door);
+        let canonical_expected = nip42_expected_relay_url(DOOR_CANONICAL_URL, &canonical);
+
+        // Positive controls, same code path as the negatives below.
+        verify_nip42_with_urls(challenge, "wss://buzz.moum.internal", &door_expected)
+            .expect("a door tag verifies on the door");
+        verify_nip42_with_urls(challenge, DOOR_CANONICAL_URL, &canonical_expected)
+            .expect("the canonical ws tag verifies on the canonical binding");
+
+        let err = verify_nip42_with_urls(challenge, DOOR_CANONICAL_URL, &door_expected)
+            .expect_err("the canonical ws tag must be refused on the door");
+        assert!(
+            matches!(err, buzz_auth::AuthError::RelayUrlMismatch),
+            "{err:?}"
+        );
+        let err =
+            verify_nip42_with_urls(challenge, "wss://buzz.moum.internal", &canonical_expected)
+                .expect_err("a door tag must be refused on the canonical binding");
+        assert!(
+            matches!(err, buzz_auth::AuthError::RelayUrlMismatch),
+            "{err:?}"
+        );
+        // Same host, wrong scheme: `ws://door` is not the door.
+        let err = verify_nip42_with_urls(challenge, "ws://buzz.moum.internal", &door_expected)
+            .expect_err("the door's host under the wrong scheme must be refused");
+        assert!(
+            matches!(err, buzz_auth::AuthError::RelayUrlMismatch),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nip98_expected_url_is_per_door_and_cross_door_is_refused() {
+        let (canonical, door) = door_and_canonical_tenants().await;
+        let door_url = nip98_expected_url(DOOR_CANONICAL_URL, &door, "/events");
+        let canonical_url = nip98_expected_url(DOOR_CANONICAL_URL, &canonical, "/events");
+        assert_eq!(door_url, "https://buzz.moum.internal/events");
+        assert_eq!(
+            canonical_url,
+            "http://buzz-relay.ai-ops-system.svc.cluster.local:3000/events"
+        );
+
+        let keys = Keys::generate();
+        let door_signed = nip98_auth_headers(&build_nip98_event_json(
+            &keys,
+            "https://buzz.moum.internal/events",
+            "POST",
+        ));
+        let canonical_signed = nip98_auth_headers(&build_nip98_event_json(
+            &keys,
+            "http://buzz-relay.ai-ops-system.svc.cluster.local:3000/events",
+            "POST",
+        ));
+
+        verify_bridge_auth(&door_signed, "POST", &door_url, Some(b""), true)
+            .expect("door-signed NIP-98 verifies on the door");
+        verify_bridge_auth(&canonical_signed, "POST", &canonical_url, Some(b""), true)
+            .expect("canonical-signed NIP-98 verifies on the canonical binding");
+
+        for (headers, expected, what) in [
+            (&canonical_signed, &door_url, "canonical token on the door"),
+            (
+                &door_signed,
+                &canonical_url,
+                "door token on the canonical binding",
+            ),
+        ] {
+            let (status, body) =
+                verify_bridge_auth(headers, "POST", expected, Some(b""), true).expect_err(what);
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{what}");
+            assert!(
+                body.get("error")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|msg| msg.contains("URL mismatch")),
+                "{what}: {body:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn media_and_nip05_schemes_follow_the_door() {
+        let (canonical, door) = door_and_canonical_tenants().await;
+        assert_eq!(
+            crate::api::media::media_base_url_for_tenant(DOOR_CANONICAL_URL, &door),
+            "https://buzz.moum.internal/media"
+        );
+        assert_eq!(
+            crate::api::media::media_base_url_for_tenant(DOOR_CANONICAL_URL, &canonical),
+            "http://buzz-relay.ai-ops-system.svc.cluster.local:3000/media"
+        );
+        assert_eq!(
+            crate::api::nip05::relay_url_for_tenant_host(DOOR_CANONICAL_URL, &door),
+            "wss://buzz.moum.internal"
         );
     }
 

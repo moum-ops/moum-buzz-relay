@@ -449,6 +449,9 @@ async fn connect_db() -> Result<Db> {
 /// deliberately NOT a default tenant: an unmapped host fails closed with an
 /// error, mirroring the relay's own `bind_community` row-zero seam. The CLI is
 /// single-community per invocation — there is no cross-community sweep.
+///
+/// Canonical on purpose: relay URL doors (`BUZZ_RELAY_URL_ALIASES`) are extra
+/// arrival addresses of this same community, so `RELAY_URL` alone names it.
 async fn resolve_admin_tenant(db: &Db) -> Result<TenantContext> {
     let relay_url =
         std::env::var("RELAY_URL").unwrap_or_else(|_| "ws://localhost:3000".to_string());
