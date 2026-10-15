@@ -690,7 +690,16 @@ mod tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 40);
+        assert_eq!(migrations.len(), 41);
+        assert_eq!(migrations[40].version, 41);
+        assert!(migrations[40]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE membership_requests"));
+        assert!(migrations[40]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE membership_request_rate"));
         assert_eq!(migrations[0].version, 1);
         assert_eq!(&*migrations[0].description, "initial schema");
         assert!(migrations[0]
@@ -1767,6 +1776,25 @@ mod tests {
         let mut expected_fences = migration.fence_attachments.clone();
         expected_fences.remove("product_feedback");
         expected_fences.remove("rate_limit_violations");
+        let admission = surface(
+            MIGRATOR
+                .iter()
+                .find(|m| m.version == 41)
+                .expect("admission migration")
+                .sql
+                .as_ref(),
+        );
+        assert_eq!(admission.tables.len(), 2);
+        assert_eq!(admission.fence_attachments.len(), 2);
+        for (table, definition) in &admission.tables {
+            assert_eq!(
+                schema.tables.get(table),
+                Some(definition),
+                "admission schema drift for {table}"
+            );
+        }
+        expected_fences.extend(admission.fence_attachments);
+
         assert_eq!(
             expected_fences, schema.fence_attachments,
             "write-fence attachment targets differ after recovery policy"

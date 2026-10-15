@@ -496,6 +496,19 @@ async fn main() -> anyhow::Result<()> {
     );
     let state = Arc::new(app_state);
 
+    // A freshly bootstrapped owner needs the original signed roster before opening
+    // the member UI. Reuse the snapshot builder rather than teaching clients to guess roles.
+    if state.config.require_relay_membership {
+        if let Some(community) = deployment_community {
+            let tenant = buzz_core::TenantContext::resolved(
+                community,
+                buzz_relay::tenant::relay_url_authority(&state.config.relay_url),
+            );
+            buzz_relay::handlers::side_effects::publish_nip43_membership_list(&tenant, &state)
+                .await?;
+        }
+    }
+
     // Inter-relay mesh (BUZZ_MESH seam). `boot_mesh` returns None when the
     // kill switch is off — nothing is bound, published, or spawned, so the
     // relay behaves byte-identically to a build without the mesh. When
@@ -1128,6 +1141,35 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // Per-relay repair loop: a global metrics leader may use a different signing
+    // key, so it cannot publish this relay's pending snapshots. Original snapshot
+    // locking serializes concurrent pods; acknowledgement follows Redis success.
+    {
+        let admission_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let signer = admission_state.relay_keypair.public_key().to_hex();
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if let Ok(pending) = admission_state.db.pending_membership_rosters(&signer).await {
+                    for (community, request_id, host) in pending {
+                        let tenant = buzz_core::TenantContext::resolved(
+                            buzz_core::CommunityId::from_uuid(community),
+                            host,
+                        );
+                        let _ = buzz_relay::api::membership_requests::repair_membership_roster(
+                            &admission_state,
+                            &tenant,
+                            request_id,
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
+    }
+
     // Usage metrics: periodic background task polling per-community stats.
     //
     // DB-derived gauges (users, channels, messages, members, workflows, git
@@ -1645,7 +1687,7 @@ fn dropped_in_memory_keys(
 /// Run one usage-metrics tick. Every pod emits its own in-memory gauges, while
 /// one leader owns the heavier database-derived snapshot.
 async fn run_usage_metrics_tick(
-    state: &AppState,
+    state: &Arc<AppState>,
     emission_scope: &EmissionScope,
     leader: &mut Option<buzz_db::UsageMetricsLeader>,
     emitted_in_memory: &mut HashSet<InMemoryMetricKey>,
@@ -1704,6 +1746,9 @@ async fn run_usage_metrics_tick(
             }
         }
         run_storage_sweep_tick(state, emission_scope, &host_map).await;
+        if let Err(error) = state.db.reap_membership_requests().await {
+            warn!(%error, "membership request retention failed");
+        }
     }
 
     Ok(())

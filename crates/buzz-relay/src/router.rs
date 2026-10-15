@@ -48,6 +48,30 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     let git_router = api::git::git_router(state.clone());
 
+    let admission_router = Router::new()
+        .route(
+            "/api/membership-requests/capabilities",
+            get(api::membership_requests::capabilities),
+        )
+        .route(
+            "/api/membership-requests",
+            post(api::membership_requests::create),
+        )
+        .route(
+            "/api/membership-requests/list",
+            post(api::membership_requests::list),
+        )
+        .route(
+            "/api/membership-requests/{id}",
+            post(api::membership_requests::status),
+        )
+        .route(
+            "/api/membership-requests/{id}/{action}",
+            post(api::membership_requests::transition),
+        )
+        .layer(RequestBodyLimitLayer::new(16 * 1024))
+        .with_state(state.clone());
+
     let git_policy_router = api::git::git_policy_router(state.clone());
 
     let admin_enabled = state.config.admin.is_some();
@@ -145,6 +169,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     // Merge — each sub-router carries its own body limit.
     // Metrics → Trace → CORS applied once over the combined router.
     let mut merged = api_router
+        .merge(admission_router)
         .merge(media_router)
         .merge(git_router)
         .merge(git_policy_router);

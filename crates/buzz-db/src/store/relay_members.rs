@@ -131,6 +131,20 @@ pub async fn add_relay_member(
     role: &str,
     added_by: Option<&str>,
 ) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    let inserted = add_relay_member_on(&mut tx, community, pubkey, role, added_by).await?;
+    tx.commit().await?;
+    Ok(inserted)
+}
+
+/// Original member insert on a caller-owned transaction for atomic admission approval.
+pub async fn add_relay_member_on(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    community: CommunityId,
+    pubkey: &str,
+    role: &str,
+    added_by: Option<&str>,
+) -> Result<bool> {
     let result = sqlx::query(
         "INSERT INTO relay_members (community_id, pubkey, role, added_by) \
          VALUES ($1, $2, $3, $4) ON CONFLICT (community_id, pubkey) DO NOTHING",
@@ -139,7 +153,7 @@ pub async fn add_relay_member(
     .bind(pubkey)
     .bind(role)
     .bind(added_by)
-    .execute(pool)
+    .execute(&mut **tx)
     .await?;
     Ok(result.rows_affected() > 0)
 }
@@ -896,8 +910,18 @@ impl Db {
             })?);
         }
 
+        // Reuse buzz-admin's same-second domination guard while holding the
+        // original snapshot lock. Returning to an earlier member set within one
+        // second otherwise reuses its event ID; ON CONFLICT rolls back and leaves
+        // the superseded roster live even though relay_members already changed.
+        let newest: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(EXTRACT(EPOCH FROM created_at)::bigint) FROM events WHERE community_id=$1 AND kind=$2 AND pubkey=$3 AND channel_id IS NULL",
+        ).bind(community_id.as_uuid()).bind(kind_i32).bind(pubkey_bytes.as_slice()).fetch_one(&mut *tx).await?;
+        let snapshot_time = nostr::Timestamp::now().as_secs().max(newest.map(|v| v as u64).unwrap_or(0).saturating_add(1));
+
         let event = EventBuilder::new(Kind::Custom(kind_i32 as u16), "")
             .tags(tags)
+            .custom_created_at(nostr::Timestamp::from_secs(snapshot_time))
             .sign_with_keys(relay_keypair)
             .map_err(|e| {
                 crate::error::DbError::InvalidData(format!("failed to sign kind:13534: {e}"))

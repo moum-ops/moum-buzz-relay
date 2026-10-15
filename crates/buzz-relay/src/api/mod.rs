@@ -1,5 +1,8 @@
 //! HTTP API — media, git, NIP-05, and the Nostr HTTP bridge.
 
+/// Reviewed, pre-membership admission workflows.
+pub mod membership_requests;
+
 pub mod admin;
 pub mod bridge;
 pub mod events;

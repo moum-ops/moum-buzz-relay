@@ -1,5 +1,8 @@
 //! Domain-owned persistence implementations.
 
+/// Reviewed admission workflow persistence.
+pub mod membership_requests;
+
 /// Explicit deployment-global admin report reads.
 pub mod admin_moderation;
 /// Community-scoped authentication allowlist persistence.
