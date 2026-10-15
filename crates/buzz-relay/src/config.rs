@@ -169,6 +169,8 @@ pub struct Config {
     /// which keeps the single-URL behaviour byte for byte. See
     /// [`crate::tenant::RelayDoors`].
     pub relay_doors: crate::tenant::RelayDoors,
+    /// Validated public connection guidance (never request-derived).
+    pub admission_connection: crate::admission_info::ConnectionInfo,
     /// Public WebSocket URL of the dedicated device-pairing relay, when configured.
     pub pairing_relay_url: Option<String>,
     /// Maximum number of concurrent WebSocket connections.
@@ -707,6 +709,12 @@ impl Config {
         let relay_doors = parse_relay_url_aliases(
             &relay_url,
             &std::env::var("BUZZ_RELAY_URL_ALIASES").unwrap_or_default(),
+        )?;
+        let admission_connection = crate::admission_info::ConnectionInfo::from_values(
+            &relay_url,
+            &std::env::var("BUZZ_RELAY_URL_ALIASES").unwrap_or_default(),
+            &std::env::var("BUZZ_ADMISSION_PUBLIC_URL").unwrap_or_default(),
+            &std::env::var("BUZZ_ADMISSION_CONTACT").unwrap_or_default(),
         )?;
 
         let pairing_relay_url = std::env::var("BUZZ_PAIRING_RELAY_URL")
@@ -1307,6 +1315,7 @@ impl Config {
             db_read_pool_size,
             relay_url,
             relay_doors,
+            admission_connection,
             pairing_relay_url,
             max_connections,
             max_concurrent_handlers,

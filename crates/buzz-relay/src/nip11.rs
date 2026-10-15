@@ -294,6 +294,8 @@ pub(crate) async fn nip11_document(state: &crate::state::AppState, raw_host: &st
         admin_api.as_deref(),
         state.config.klipy.as_ref().map(|_| "klipy"),
     );
+    info.contact
+        .clone_from(&state.config.admission_connection.admin_contact);
     let tenant = if state.config.push_enabled {
         crate::tenant::bind_community(&state.db, raw_host, &state.config.relay_doors)
             .await

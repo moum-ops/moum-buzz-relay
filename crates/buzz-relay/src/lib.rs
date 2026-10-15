@@ -3,6 +3,8 @@
 //! NIP-01 WebSocket relay for Buzz private team communication.
 
 mod admission;
+/// Public connection guidance for reviewed admission.
+pub mod admission_info;
 mod build_info;
 
 /// REST API route handlers.

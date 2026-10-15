@@ -26,9 +26,9 @@ type Response = Result<Json<Value>, Failure>;
 const ROOT: &str = "/api/membership-requests";
 
 /// Advertise admission independently of NIP-43.
-pub async fn capabilities() -> Json<Value> {
+pub async fn capabilities(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(
-        json!({"version":1,"modes":["key","information"],"request_ttl_seconds":604800,"key_request_ttl_seconds":86400}),
+        json!({"version":1,"modes":["key","information"],"request_ttl_seconds":604800,"key_request_ttl_seconds":86400,"connection":state.config.admission_connection}),
     )
 }
 fn digest(value: &str) -> String {
