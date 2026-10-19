@@ -13,6 +13,8 @@ pub mod media;
 pub mod mesh_demo;
 pub mod nip05;
 pub mod operator;
+/// Tenant-generation pinned bridge contract.
+pub mod tenant_pin;
 pub mod workflows;
 
 // Re-export imeta helpers used by ingest pipeline.

@@ -835,7 +835,7 @@ pub async fn submit_event(
 ///
 /// Carries enough structured data for the terminal attribution log while also
 /// holding the HTTP response so the thin wrapper can return it unchanged.
-enum SubmitOutcome {
+pub(super) enum SubmitOutcome {
     /// Ingest pipeline ran and returned a result (accepted or not).
     Ok {
         accepted: bool,
@@ -864,7 +864,7 @@ enum SubmitOutcome {
 }
 
 impl SubmitOutcome {
-    fn into_response(self) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    pub(super) fn into_response(self) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
         match self {
             SubmitOutcome::Ok { response, .. } => Ok(response),
             SubmitOutcome::ParseFail { response, .. } => Err(response),
@@ -878,7 +878,7 @@ impl SubmitOutcome {
 /// parse, and ingest.  Returns a [`SubmitOutcome`] that carries both the log
 /// fields and the HTTP response so the thin wrapper can emit exactly one
 /// terminal attribution line covering every outcome.
-async fn submit_event_authed(
+pub(super) async fn submit_event_authed(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     headers: &HeaderMap,
@@ -1094,7 +1094,7 @@ pub async fn query_events(
 /// Filter execution for [`query_events`], run once NIP-98 auth succeeds.
 /// Handles admission, replay, membership, and all filter paths so the thin
 /// wrapper above can emit exactly one terminal attribution line from the Result.
-async fn query_events_authed(
+pub(super) async fn query_events_authed(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     headers: &HeaderMap,

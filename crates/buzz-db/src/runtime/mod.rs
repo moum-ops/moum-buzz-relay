@@ -1,3 +1,4 @@
+mod constructors;
 pub mod migration;
 pub(crate) mod observability;
 pub mod replica_fence;
@@ -118,6 +119,8 @@ pub struct Db {
     pub(crate) pool: PgPool,
     /// Maximum connections configured for this pool (from [`DbConfig::max_connections`]).
     pub(crate) max_connections: u32,
+    /// Shared request-pin budget; one-connection pools deliberately admit none.
+    pub(crate) host_pin_capacity: std::sync::Arc<tokio::sync::Semaphore>,
     /// Optional read-replica pool (from [`DbConfig::read_database_url`]).
     ///
     /// `None` means no replica is configured and every read routes to the
@@ -498,6 +501,9 @@ impl Db {
         Ok(Self {
             pool,
             max_connections: config.max_connections,
+            host_pin_capacity: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                (config.max_connections / 2).min(4) as usize,
+            )),
             read_pool,
             read_max_connections,
             fence: std::sync::Arc::new(replica_fence::ReplicaFence::new()),
@@ -615,38 +621,6 @@ impl Db {
                 ),
             }
         });
-    }
-
-    /// Creates a `Db` from an existing `PgPool` (useful in tests).
-    pub fn from_pool(pool: PgPool) -> Self {
-        Self {
-            max_connections: pool.options().get_max_connections(),
-            read_max_connections: pool.options().get_max_connections(),
-            pool,
-            read_pool: None,
-            fence: std::sync::Arc::new(replica_fence::ReplicaFence::new()),
-            replica_read_max_age: None,
-            reader_aurora_identity: std::sync::Arc::new(std::sync::OnceLock::new()),
-        }
-    }
-
-    /// Creates a `Db` from distinct writer and read pools (useful in tests,
-    /// where a second database stands in for a lagged replica).
-    ///
-    /// The fence starts closed; tests that want cursor pages served by the
-    /// fake replica must open it via
-    /// [`replica_fence::ReplicaFence::force_open_for_tests`] (see
-    /// [`Db::fence`]).
-    pub fn from_pools(pool: PgPool, read_pool: PgPool) -> Self {
-        Self {
-            max_connections: pool.options().get_max_connections(),
-            read_max_connections: read_pool.options().get_max_connections(),
-            pool,
-            read_pool: Some(read_pool),
-            fence: std::sync::Arc::new(replica_fence::ReplicaFence::new()),
-            replica_read_max_age: None,
-            reader_aurora_identity: std::sync::Arc::new(std::sync::OnceLock::new()),
-        }
     }
 
     /// Test hook: set the head-fetch routing budget (Predicate A), which

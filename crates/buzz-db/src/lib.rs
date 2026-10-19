@@ -53,6 +53,7 @@ pub use error::{DbError, Result};
 pub use event::{EventQuery, DEFAULT_MAX_PAGE_LIMIT};
 pub use reaction::ReactionEventInsertOutcome;
 pub use reminder::DueReminder;
+pub use store::host_pin::HostPin;
 pub use usage::UsageMetricsLeader;
 
 use buzz_core::CommunityId;
