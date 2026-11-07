@@ -1129,13 +1129,18 @@ pub async fn emit_group_discovery_events(
     state: &Arc<AppState>,
     channel_id: Uuid,
 ) -> anyhow::Result<()> {
-    let channel = state.db.get_channel(tenant.community(), channel_id).await?;
     let members = state.db.get_members(tenant.community(), channel_id).await?;
 
     let relay_pubkey_hex = hex::encode(state.relay_keypair.public_key().to_bytes());
     let group_id = channel_id.to_string();
 
     {
+        let relay_pubkey = state.relay_keypair.public_key().to_bytes();
+        let mut snapshot = state
+            .db
+            .lock_channel_metadata(tenant.community(), channel_id, &relay_pubkey)
+            .await?;
+        let channel = &snapshot.channel;
         let mut tags: Vec<Tag> = vec![Tag::parse(["d", &group_id])?];
         tags.push(Tag::parse(["name", &channel.name])?);
         if let Some(ref desc) = channel.description {
@@ -1187,15 +1192,29 @@ pub async fn emit_group_discovery_events(
         if let Some(ref deadline) = channel.ttl_deadline {
             tags.push(Tag::parse(["ttl_deadline", &deadline.to_rfc3339()])?);
         }
-        emit_addressable_discovery_event(
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let timestamp = snapshot.next_timestamp(now).await?;
+        let event = EventBuilder::new(Kind::Custom(KIND_NIP29_GROUP_METADATA as u16), "")
+            .tags(tags)
+            .custom_created_at(nostr::Timestamp::from(timestamp))
+            .sign_with_keys(&state.relay_keypair)?;
+        let (stored, inserted) = snapshot.replace(&event).await?;
+        anyhow::ensure!(
+            inserted,
+            "locked channel metadata replacement was not inserted"
+        );
+        snapshot.release().await?;
+        dispatch_persistent_event(
             tenant,
             state,
-            channel_id,
+            &stored,
             KIND_NIP29_GROUP_METADATA,
-            tags,
             &relay_pubkey_hex,
+            None,
         )
-        .await?;
+        .await;
     }
 
     {
@@ -1219,8 +1238,8 @@ pub async fn emit_group_discovery_events(
     }
 
     // Re-capture membership behind the writer lock immediately before the
-    // authoritative 39002 replacement. Metadata/admin snapshots retain their
-    // existing behavior; only membership publication needs this freshness fence.
+    // authoritative 39002 replacement. Metadata uses its own coordinate lock;
+    // admin snapshots retain their existing behavior.
     let relay_pubkey = state.relay_keypair.public_key().to_bytes();
     let mut member_snapshot = state
         .db

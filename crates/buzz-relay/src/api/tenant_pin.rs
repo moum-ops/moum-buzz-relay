@@ -77,7 +77,7 @@ fn strict_auth(
         .get("authorization")
         .and_then(|h| h.to_str().ok())
         .and_then(|h| h.strip_prefix("Nostr "))
-        .ok_or_else(|| mismatch())?;
+        .ok_or_else(mismatch)?;
     let raw = STANDARD.decode(encoded).map_err(|_| mismatch())?;
     let event: nostr::Event = serde_json::from_slice(&raw).map_err(|_| mismatch())?;
     // These are the SAME already-verified signed bytes, never request metadata.

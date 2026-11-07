@@ -5,7 +5,7 @@
 //! - `private`: hidden, invite-only
 
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use uuid::Uuid;
 
 use crate::error::{DbError, Result};
@@ -269,6 +269,15 @@ pub async fn get_channel(
     community_id: CommunityId,
     channel_id: Uuid,
 ) -> Result<ChannelRecord> {
+    let mut connection = pool.acquire().await?;
+    get_channel_on_connection(&mut connection, community_id, channel_id).await
+}
+
+async fn get_channel_on_connection(
+    connection: &mut PgConnection,
+    community_id: CommunityId,
+    channel_id: Uuid,
+) -> Result<ChannelRecord> {
     let row = sqlx::query(
         r#"
         SELECT id, name, channel_type::text AS channel_type, visibility::text AS visibility,
@@ -283,7 +292,7 @@ pub async fn get_channel(
     )
     .bind(community_id.as_uuid())
     .bind(channel_id)
-    .fetch_optional(pool)
+    .fetch_optional(connection)
     .await?
     .ok_or(DbError::ChannelNotFound(channel_id))?;
 
@@ -909,11 +918,305 @@ impl Db {
     }
 }
 
+/// Metadata snapshot held behind the canonical addressable replacement lock.
+/// Capture, timestamp selection and replacement use one admitted connection.
+pub struct LockedChannelMetadata {
+    /// Channel state captured only after the publication lock was acquired.
+    pub channel: ChannelRecord,
+    pubkey: Vec<u8>,
+    community_id: CommunityId,
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+}
+
+impl LockedChannelMetadata {
+    /// Allocate a strictly newer timestamp while retaining the publication lock.
+    pub async fn next_timestamp(&mut self, now: u64) -> Result<u64> {
+        let latest: Option<DateTime<Utc>> = sqlx::query_scalar(
+            "SELECT created_at FROM events WHERE community_id=$1 AND kind=39000 AND pubkey=$2 AND channel_id=$3 AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1"
+        ).bind(self.community_id.as_uuid()).bind(&self.pubkey).bind(self.channel.id)
+        .fetch_optional(&mut *self.tx).await?;
+        Ok(now.max(latest.map(|at| at.timestamp() as u64 + 1).unwrap_or(now)))
+    }
+
+    /// Store only metadata for this guard's tenant, channel and signing key.
+    pub async fn replace(
+        &mut self,
+        event: &nostr::Event,
+    ) -> Result<(buzz_core::StoredEvent, bool)> {
+        if buzz_core::kind::event_kind_i32(event) != 39000
+            || event.pubkey.to_bytes().as_slice() != self.pubkey.as_slice()
+            || crate::event::extract_d_tag(event) != Some(self.channel.id.to_string())
+        {
+            return Err(DbError::InvalidData(
+                "metadata event does not match its locked coordinate".into(),
+            ));
+        }
+        let channel_id = self.channel.id;
+        let community_id = self.community_id;
+        let kind = 39000;
+        let pubkey = event.pubkey.to_bytes();
+        let created_at_secs = event.created_at.as_secs() as i64;
+        let created_at = chrono::DateTime::from_timestamp(created_at_secs, 0)
+            .ok_or(DbError::InvalidTimestamp(created_at_secs))?;
+        let existing: Option<(chrono::DateTime<Utc>, Vec<u8>)> = sqlx::query_as(
+            "SELECT created_at, id FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND channel_id = $4 AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
+        )
+        .bind(community_id.as_uuid())
+        .bind(kind)
+        .bind(pubkey.as_slice())
+        .bind(channel_id)
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        let incoming_id = event.id.as_bytes().as_slice();
+        if let Some((existing_ts, existing_id)) = existing {
+            if created_at < existing_ts
+                || (created_at == existing_ts && incoming_id >= existing_id.as_slice())
+            {
+                return Ok((
+                    buzz_core::StoredEvent::with_received_at(
+                        event.clone(),
+                        Utc::now(),
+                        Some(channel_id),
+                        false,
+                    ),
+                    false,
+                ));
+            }
+        }
+        let tags = serde_json::to_value(&event.tags)?;
+
+        sqlx::query("UPDATE events SET deleted_at = NOW() WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND channel_id = $4 AND deleted_at IS NULL")
+            .bind(community_id.as_uuid()).bind(kind).bind(pubkey.as_slice()).bind(channel_id)
+            .execute(&mut *self.tx).await?;
+        let received_at = Utc::now();
+        let sig = event.sig.serialize();
+        let inserted = sqlx::query("INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING")
+            .bind(community_id.as_uuid()).bind(event.id.as_bytes().as_slice())
+            .bind(pubkey.as_slice()).bind(created_at).bind(kind).bind(tags)
+            .bind(&event.content).bind(sig.as_slice()).bind(received_at).bind(channel_id)
+            .bind(crate::event::extract_d_tag(event)).execute(&mut *self.tx).await?;
+        if inserted.rows_affected() == 0 {
+            return Err(DbError::InvalidData(
+                "channel metadata event id already exists".into(),
+            ));
+        }
+        crate::insert_mentions_in_transaction(&mut self.tx, community_id, event, Some(channel_id))
+            .await?;
+        Ok((
+            buzz_core::StoredEvent::with_received_at(
+                event.clone(),
+                received_at,
+                Some(channel_id),
+                true,
+            ),
+            true,
+        ))
+    }
+
+    /// Commit the event and release the publication lock before fan-out.
+    pub async fn release(self) -> Result<()> {
+        self.tx.commit().await?;
+        Ok(())
+    }
+}
+
+impl Db {
+    /// Serialize metadata capture and replacement using the canonical coordinate lock.
+    pub async fn lock_channel_metadata(
+        &self,
+        community_id: CommunityId,
+        channel_id: Uuid,
+        pubkey: &[u8],
+    ) -> Result<LockedChannelMetadata> {
+        let mut tx = self.pool.begin().await?;
+        let lock = crate::replaceable::event_replacement_lock_key(
+            community_id,
+            39000,
+            pubkey,
+            Some(channel_id.as_bytes()),
+        );
+        crate::observability::observe_advisory_lock(
+            crate::observability::LockType::Replacement,
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(lock)
+                .execute(&mut *tx),
+        )
+        .await?;
+        // This read must follow the lock: a snapshot captured before waiting
+        // can overwrite a newer archive with a later event timestamp.
+        let channel = get_channel_on_connection(&mut tx, community_id, channel_id).await?;
+        Ok(LockedChannelMetadata {
+            channel,
+            pubkey: pubkey.to_vec(),
+            community_id,
+            tx,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::user::ensure_user;
     use nostr::Keys;
+
+    async fn metadata_test_pool() -> PgPool {
+        let url = std::env::var("TEST_DATABASE_URL")
+            .expect("metadata regression requires an owned TEST_DATABASE_URL");
+        PgPool::connect(&url)
+            .await
+            .expect("connect to isolated test DB")
+    }
+
+    async fn store_metadata(
+        snapshot: &mut LockedChannelMetadata,
+        keys: &Keys,
+    ) -> buzz_core::StoredEvent {
+        use nostr::{EventBuilder, Kind, Tag, Timestamp};
+        let id = snapshot.channel.id.to_string();
+        let mut tags = vec![Tag::parse(["d", &id]).unwrap()];
+        if snapshot.channel.archived_at.is_some() {
+            tags.push(Tag::parse(["archived", "true"]).unwrap());
+        }
+        let timestamp = snapshot
+            .next_timestamp(Timestamp::now().as_secs())
+            .await
+            .unwrap();
+        let event = EventBuilder::new(Kind::Custom(39000), "")
+            .tags(tags)
+            .custom_created_at(Timestamp::from(timestamp))
+            .sign_with_keys(keys)
+            .unwrap();
+        let (stored, inserted) = snapshot.replace(&event).await.unwrap();
+        assert!(inserted);
+        stored
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn migration_schema_metadata_capture_waits_for_publication_lock_and_reads_the_latest_archive(
+    ) {
+        let pool = metadata_test_pool().await;
+        crate::migration::run_migrations(&pool).await.unwrap();
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let keys = Keys::generate();
+        let pubkey = keys.public_key().to_bytes();
+        ensure_user(&pool, community, &pubkey).await.unwrap();
+        let channel = create_test_channel(
+            &pool,
+            *community.as_uuid(),
+            "metadata-lock",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &pubkey,
+            None,
+        )
+        .await
+        .unwrap();
+        let db = Db::from_pool(pool.clone());
+        let mut old = db
+            .lock_channel_metadata(community, channel.id, &pubkey)
+            .await
+            .unwrap();
+        assert!(old.channel.archived_at.is_none());
+        let db2 = Db::from_pool(pool.clone());
+        let waiting = tokio::spawn(async move {
+            db2.lock_channel_metadata(community, channel.id, &pubkey)
+                .await
+                .unwrap()
+        });
+        // Observe the production lock wait, rather than guessing timing with a sleep.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let count: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event='advisory'")
+                    .fetch_one(&pool).await.unwrap();
+                if count > 0 { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("second publisher must wait behind the first");
+        db.archive_channel(community, channel.id).await.unwrap();
+        let old_event = store_metadata(&mut old, &keys).await;
+        old.release().await.unwrap();
+        let mut fresh = waiting.await.unwrap();
+        assert!(
+            fresh.channel.archived_at.is_some(),
+            "snapshot must be captured after the wait, not before it"
+        );
+        let fresh_event = store_metadata(&mut fresh, &keys).await;
+        fresh.release().await.unwrap();
+        assert!(fresh_event.event.created_at > old_event.event.created_at);
+        let rows = db
+            .query_events(&crate::event::EventQuery {
+                kinds: Some(vec![39000]),
+                channel_id: Some(channel.id),
+                ..crate::event::EventQuery::for_community(community)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0]
+            .event
+            .tags
+            .iter()
+            .any(|tag| tag.as_slice() == ["archived", "true"]));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn migration_schema_metadata_guard_rejects_other_channels_keys_and_kinds() {
+        use nostr::{EventBuilder, Kind, Tag};
+        let pool = metadata_test_pool().await;
+        crate::migration::run_migrations(&pool).await.unwrap();
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let keys = Keys::generate();
+        let pubkey = keys.public_key().to_bytes();
+        ensure_user(&pool, community, &pubkey).await.unwrap();
+        let channel = create_test_channel(
+            &pool,
+            *community.as_uuid(),
+            "metadata-scope",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &pubkey,
+            None,
+        )
+        .await
+        .unwrap();
+        let db = Db::from_pool(pool.clone());
+        let foreign = CommunityId::from_uuid(make_test_community(&pool).await);
+        assert!(db
+            .lock_channel_metadata(foreign, channel.id, &pubkey)
+            .await
+            .is_err());
+        let mut snapshot = db
+            .lock_channel_metadata(community, channel.id, &pubkey)
+            .await
+            .unwrap();
+        let wrong_key = Keys::generate();
+        for (kind, id, signer) in [
+            (39000, Uuid::new_v4(), &keys),
+            (39000, channel.id, &wrong_key),
+            (9002, channel.id, &keys),
+        ] {
+            let event = EventBuilder::new(Kind::Custom(kind), "")
+                .tags([Tag::parse(["d", &id.to_string()]).unwrap()])
+                .sign_with_keys(signer)
+                .unwrap();
+            assert!(snapshot.replace(&event).await.is_err());
+        }
+        snapshot.release().await.unwrap();
+        let rows = db
+            .query_events(&crate::event::EventQuery {
+                kinds: Some(vec![39000]),
+                channel_id: Some(channel.id),
+                ..crate::event::EventQuery::for_community(community)
+            })
+            .await
+            .unwrap();
+        assert!(rows.is_empty());
+    }
 
     const TEST_DB_URL: &str = "postgres://buzz:buzz_dev@localhost:5432/buzz"; // sadscan:disable np.postgres.1 -- local test-only credentials
 

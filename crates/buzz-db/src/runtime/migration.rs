@@ -690,7 +690,12 @@ mod tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 41);
+        assert_eq!(migrations.len(), 42);
+        assert_eq!(migrations[41].version, 42);
+        assert!(migrations[41]
+            .sql
+            .as_str()
+            .contains("CREATE FUNCTION enforce_tenant_generation_host_pin_v1"));
         assert_eq!(migrations[40].version, 41);
         assert!(migrations[40]
             .sql
