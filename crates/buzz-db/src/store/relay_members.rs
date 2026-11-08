@@ -656,6 +656,16 @@ impl Db {
         }
     }
 
+    /// Final socket admission must not consult a bounded-stale replica after removal.
+    #[datastore_span(name = "is_relay_member_writer", system = "postgresql")]
+    pub async fn is_relay_member_writer(
+        &self,
+        community: CommunityId,
+        pubkey: &str,
+    ) -> Result<bool> {
+        is_relay_member(&self.pool, community, pubkey).await
+    }
+
     /// Returns the relay member record for `pubkey` in `community`, or `None` if not found.
     #[datastore_span(name = "get_relay_member", system = "postgresql")]
     pub async fn get_relay_member(

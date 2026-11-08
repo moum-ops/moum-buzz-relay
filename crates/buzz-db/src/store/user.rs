@@ -488,6 +488,22 @@ impl Db {
         crate::user::get_agent_channel_policy(&self.pool, community_id, pubkey).await
     }
 
+    /// Upstream #8005: writer-authoritative sweep for sockets predating owner linkage.
+    #[datastore_span(name = "list_agents_for_owner", system = "postgresql")]
+    pub async fn list_agents_for_owner(
+        &self,
+        community: CommunityId,
+        owner: &[u8],
+    ) -> Result<Vec<Vec<u8>>> {
+        Ok(sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT pubkey FROM users WHERE community_id = $1 AND agent_owner_pubkey = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(owner)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// Check whether `actor_pubkey` is the agent owner of `target_pubkey`.
     #[datastore_span(name = "is_agent_owner", system = "postgresql")]
     pub async fn is_agent_owner(

@@ -18,6 +18,92 @@ use crate::connection::{AuthState, ConnectionState};
 use crate::protocol::RelayMessage;
 use crate::state::AppState;
 
+/// Shared root/audio ban and owner cascade, adapted from upstream a38707d35 (#8005).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BanOutcome {
+    Clear,
+    Banned,
+    DbError,
+}
+
+pub(crate) async fn community_ban_outcome(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    pubkey: nostr::PublicKey,
+    auth_tag_json: Option<&str>,
+    signed_at: Option<u64>,
+) -> BanOutcome {
+    for key in std::iter::once(pubkey).chain(crate::api::relay_members::extract_nip_oa_owner(
+        pubkey.as_bytes(),
+        auth_tag_json,
+        signed_at,
+    )) {
+        match state
+            .db
+            .moderation_restriction_state(community, key.as_bytes())
+            .await
+        {
+            Ok(value) if value.banned => return BanOutcome::Banned,
+            Ok(_) => {}
+            Err(_) => return BanOutcome::DbError,
+        }
+    }
+    BanOutcome::Clear
+}
+
+pub(crate) async fn admitted_owner(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    pubkey: nostr::PublicKey,
+    proven: Option<nostr::PublicKey>,
+) -> Result<Option<[u8; 32]>, &'static str> {
+    if let Some(owner) = proven {
+        return Ok(Some(owner.to_bytes()));
+    }
+    state
+        .db
+        .get_agent_channel_policy(community, pubkey.as_bytes())
+        .await
+        .map_err(|_| "error: internal error checking agent owner")?
+        .and_then(|(_, owner)| owner)
+        .map(|owner| {
+            owner
+                .try_into()
+                .map_err(|_| "error: invalid stored agent owner")
+        })
+        .transpose()
+}
+
+/// Bind first, then read the writer: revocation either sees this socket or these reads see it.
+pub(crate) async fn final_admission_denial(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    pubkey: nostr::PublicKey,
+    tag: Option<&str>,
+    signed_at: Option<u64>,
+) -> Option<&'static str> {
+    match community_ban_outcome(state, community, pubkey, tag, signed_at).await {
+        BanOutcome::Banned => return Some("blocked: you are banned from this community"),
+        BanOutcome::DbError => return Some("error: internal error checking restriction state"),
+        BanOutcome::Clear => {}
+    }
+    match crate::api::relay_members::check_relay_membership_authoritative(
+        state,
+        community,
+        pubkey.as_bytes(),
+        tag,
+        signed_at,
+    )
+    .await
+    {
+        Ok(crate::api::relay_members::MembershipDecision::Denied) => {
+            Some("restricted: not a relay member")
+        }
+        Ok(_) => None,
+        Err(_) => Some("error: internal error checking relay membership"),
+    }
+}
+
 /// Extract a NIP-OA `auth` tag from a verified AUTH event and serialize it as
 /// the JSON-array string that [`buzz_sdk::nip_oa::verify_auth_tag`] expects.
 ///
@@ -91,6 +177,21 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
     {
         Ok(mut auth_ctx) => {
             let pubkey = auth_ctx.pubkey;
+            // The verified principal is visible to revocation before any policy/owner DB await.
+            state
+                .conn_manager
+                .set_authenticated_pubkey(conn_id, pubkey.to_bytes().to_vec());
+            // This is identity binding, not authorization. The writer policy gate still follows.
+            // Record the verified delegation before first-owner materialization sends a rebind.
+            if let Some(owner) = crate::api::relay_members::extract_nip_oa_owner(
+                pubkey.as_bytes(),
+                auth_tag_json.as_deref(),
+                Some(signed_auth_created_at),
+            ) {
+                state
+                    .conn_manager
+                    .set_proven_owner(conn_id, owner.to_bytes());
+            }
 
             // Community ban gate (NIP-42 seam). Runs immediately after auth
             // verification succeeds and before the allowlist and relay-membership
@@ -278,6 +379,49 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                 }
             }
 
+            let owner = match admitted_owner(
+                &state,
+                conn.tenant.community(),
+                pubkey,
+                auth_ctx.agent_owner_pubkey,
+            )
+            .await
+            {
+                Ok(owner) => owner,
+                Err(reason) => {
+                    *conn.auth_state.write().await = AuthState::Failed;
+                    let _ = conn.ctrl_tx.try_send(WsMessage::Text(
+                        RelayMessage::ok(&event_id_hex, false, reason).into(),
+                    ));
+                    conn.cancel.cancel();
+                    return;
+                }
+            };
+            state
+                .conn_manager
+                .set_authenticated_pubkey(conn_id, pubkey.to_bytes().to_vec());
+            if let Some(owner) = owner {
+                state.conn_manager.set_admitted_owner(conn_id, owner);
+            }
+            if let Some(reason) = final_admission_denial(
+                &state,
+                conn.tenant.community(),
+                pubkey,
+                auth_tag_json.as_deref(),
+                Some(signed_auth_created_at),
+            )
+            .await
+            {
+                *conn.auth_state.write().await = AuthState::Failed;
+                let _ = conn.ctrl_tx.try_send(WsMessage::Text(
+                    RelayMessage::ok(&event_id_hex, false, reason).into(),
+                ));
+                conn.cancel.cancel();
+                return;
+            }
+            if conn.cancel.is_cancelled() {
+                return;
+            }
             info!(conn_id = %conn_id, pubkey = %pubkey.to_hex(), "NIP-42 auth successful");
             *conn.auth_state.write().await = AuthState::Authenticated(auth_ctx);
             state

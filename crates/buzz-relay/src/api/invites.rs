@@ -287,6 +287,14 @@ pub async fn mint_invite(
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let (tenant, pubkey) = authenticate(&state, &headers, "/api/invites", &body).await?;
+    super::relay_members::enforce_relay_membership(
+        &state,
+        tenant.community(),
+        pubkey.as_bytes(),
+        None,
+        None,
+    )
+    .await?;
 
     // Authz mirrors kind:9030 (add member): owner or admin only.
     let sender_hex = pubkey.to_hex();
@@ -378,6 +386,26 @@ pub async fn claim_invite(
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let (tenant, pubkey) = authenticate(&state, &headers, "/api/invites/claim", &body).await?;
+    match crate::handlers::auth::community_ban_outcome(
+        &state,
+        tenant.community(),
+        pubkey,
+        None,
+        None,
+    )
+    .await
+    {
+        crate::handlers::auth::BanOutcome::Clear => {}
+        crate::handlers::auth::BanOutcome::Banned => {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "blocked: you are banned from this community",
+            ))
+        }
+        crate::handlers::auth::BanOutcome::DbError => {
+            return Err(internal_error("error checking restriction state"))
+        }
+    }
 
     if claim_rate_limited(&state, tenant.community(), &pubkey) {
         return Err(api_error(

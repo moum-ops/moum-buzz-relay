@@ -1047,7 +1047,7 @@ async fn main() -> anyhow::Result<()> {
                             event_id,
                             reason,
                         } => {
-                            state_for_conn_ctrl.conn_manager.disconnect_pubkey(
+                            state_for_conn_ctrl.disconnect_pubkey_control_local(
                                 scoped.community_id,
                                 &pubkey,
                                 &event_id,

@@ -1143,7 +1143,8 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
         // leaves this empty and the close stays silent, as before.
         let mut teardown_reason: Option<GoodbyeReason> = None;
 
-        let result = loop {
+        // Keep `?` inside this scope: all failures must reach registered-peer teardown.
+        let result = async { loop {
             // A future that never resolves when there is no loss signal, so the
             // `select!` degenerates to a plain recv for the `None` case.
             let lost_fired = async {
@@ -1193,7 +1194,7 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break Ok(()),
                     };
-                    stream.send_frame(MeshStreamFrame::Data {
+                    send_huddle_control_bounded(&mut stream, MeshStreamFrame::Data {
                         fenced,
                         payload: encode_control(&msg)?,
                     }).await?;
@@ -1282,8 +1283,7 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
                             None => break Err(e),
                         },
                     };
-                    if let Err(e) = stream
-                        .send_frame(MeshStreamFrame::Data {
+                    if let Err(e) = send_huddle_control_bounded(&mut stream, MeshStreamFrame::Data {
                             fenced,
                             payload: encode_control(&reply)?,
                         })
@@ -1314,8 +1314,7 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
                     }) else {
                         break Ok(());
                     };
-                    stream
-                        .send_frame(MeshStreamFrame::Data {
+                    send_huddle_control_bounded(&mut stream, MeshStreamFrame::Data {
                             fenced,
                             payload: encode_control(&roster_snapshot_msg(&room))?,
                         })
@@ -1332,16 +1331,18 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
                     ));
                 }
             }
-        };
+        } }.await;
 
         // Owner-initiated teardown: tell the non-owner pod why this owner is
         // closing so it can rejoin against Redis. Best-effort — teardown
         // proceeds even if the stream is already gone. Normal stream/client
         // closes stay silent.
         if let Some(reason) = teardown_reason {
-            let _ = stream
-                .send_frame(MeshStreamFrame::Goodbye { fenced, reason })
-                .await;
+            let _ = send_huddle_control_bounded(
+                &mut stream,
+                MeshStreamFrame::Goodbye { fenced, reason },
+            )
+            .await;
         }
 
         // Teardown: drop every peer this stream registered, regardless of how
@@ -1354,6 +1355,12 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
             for (_pubkey, peer_id) in registered {
                 if let Some(delta) = room.remove_peer(peer_id) {
                     broadcast_peer_left(&room, delta, session_id);
+                }
+            }
+            if let Some(community) = stream_community {
+                let community = CommunityId::from_uuid(community);
+                if self.rooms.cleanup_if_empty(community, session_id) {
+                    self.owners.release(session_id, fenced.generation);
                 }
             }
         }
@@ -1686,6 +1693,16 @@ impl From<MeshError> for DialError {
     }
 }
 
+/// Bound mesh control writes: a peer that stops reading must not pin its registered room peers.
+async fn send_huddle_control_bounded(
+    stream: &mut MeshStream,
+    frame: MeshStreamFrame,
+) -> Result<(), MeshError> {
+    tokio::time::timeout(Duration::from_secs(5), stream.send_frame(frame))
+        .await
+        .map_err(|_| MeshError::Transport("huddle control write timed out".into()))?
+}
+
 /// Open a `HuddleControl` stream to the owner and register the local client.
 ///
 /// On success the owner has admitted the client as a remote peer and returned
@@ -1711,18 +1728,26 @@ pub async fn dial_remote_owner(
     // `open_session_stream` sends the Hello before returning.
     let mut stream = transport.open_session_stream(owner, hello).await?;
 
-    stream
-        .send_frame(MeshStreamFrame::Data {
+    send_huddle_control_bounded(
+        &mut stream,
+        MeshStreamFrame::Data {
             fenced,
             payload: encode_control(&HuddleControlMsg::RegisterPeer {
                 community_id: *community_id.as_uuid(),
                 pubkey: pubkey.clone(),
                 protocol_version,
             })?,
-        })
-        .await?;
+        },
+    )
+    .await?;
 
-    match stream.recv_frame().await? {
+    match tokio::time::timeout(Duration::from_secs(5), stream.recv_frame())
+        .await
+        .map_err(|_| {
+            DialError::Mesh(MeshError::Transport(
+                "huddle registration reply timed out".into(),
+            ))
+        })?? {
         Some(MeshStreamFrame::Data { payload, .. }) => match decode_control(&payload)? {
             HuddleControlMsg::PeerRegistered {
                 peer_index,
@@ -1820,16 +1845,17 @@ pub async fn send_clean_close(stream: &mut MeshStream, fenced: FencedHeader, pub
     if let Ok(payload) = encode_control(&HuddleControlMsg::UnregisterPeer {
         pubkey: pubkey.to_string(),
     }) {
-        let _ = stream
-            .send_frame(MeshStreamFrame::Data { fenced, payload })
-            .await;
+        let _ =
+            send_huddle_control_bounded(stream, MeshStreamFrame::Data { fenced, payload }).await;
     }
-    let _ = stream
-        .send_frame(MeshStreamFrame::Goodbye {
+    let _ = send_huddle_control_bounded(
+        stream,
+        MeshStreamFrame::Goodbye {
             fenced,
             reason: HUDDLE_SESSION_ENDED,
-        })
-        .await;
+        },
+    )
+    .await;
     let _ = stream.finish();
 }
 

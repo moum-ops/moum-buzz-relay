@@ -467,10 +467,13 @@ pub async fn restriction_state(
     let row = sqlx::query(
         r#"
         SELECT
-            (banned AND (ban_expires_at IS NULL OR ban_expires_at > now())) AS banned,
-            CASE WHEN muted_until > now() THEN muted_until ELSE NULL END AS muted_until
+            COALESCE(bool_or(banned AND (ban_expires_at IS NULL OR ban_expires_at > now())), false) AS banned,
+            max(CASE WHEN muted_until > now() THEN muted_until END) AS muted_until
         FROM community_bans
-        WHERE community_id = $1 AND pubkey = $2
+        WHERE community_id = $1 AND pubkey IN (
+            SELECT $2::bytea UNION ALL SELECT agent_owner_pubkey FROM users
+            WHERE community_id = $1 AND pubkey = $2 AND agent_owner_pubkey IS NOT NULL
+        )
         "#,
     )
     .bind(community.as_uuid())

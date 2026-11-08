@@ -57,6 +57,10 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// Missed pong limit before disconnect.
 const MAX_MISSED_PONGS: u8 = 3;
 
+#[path = "admission.rs"]
+mod admission;
+use admission::{close_bounded, send_or_cancel, settle_on_cancel, AudioAdmissionGuard};
+
 /// Auth timeout.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -182,10 +186,14 @@ async fn handle_active_audio_connection(
     let challenge = generate_challenge();
     let challenge_msg =
         serde_json::json!({"type": "challenge", "challenge": challenge}).to_string();
-    if ws_send
-        .send(WsMessage::Text(challenge_msg.into()))
-        .await
-        .is_err()
+    if send_or_cancel(
+        &mut ws_send,
+        WsMessage::Text(challenge_msg.into()),
+        &cancel,
+        &disconnect_reason,
+    )
+    .await
+    .is_err()
     {
         return;
     }
@@ -232,13 +240,17 @@ async fn handle_active_audio_connection(
         Ok(ctx) => ctx,
         Err(e) => {
             warn!(channel_id = %channel_id, "audio auth failed: {e}");
-            let _ = ws_send
-                .send(WsMessage::Text(
+            let _ = send_or_cancel(
+                &mut ws_send,
+                WsMessage::Text(
                     serde_json::json!({"type":"error","message":"auth failed"})
                         .to_string()
                         .into(),
-                ))
-                .await;
+                ),
+                &cancel,
+                &disconnect_reason,
+            )
+            .await;
             return;
         }
     };
@@ -247,6 +259,14 @@ async fn handle_active_audio_connection(
     let pubkey_hex = pubkey.to_hex();
     let pubkey_bytes = pubkey.to_bytes().to_vec();
     let parent_channel_id = auth_msg.parent_channel_id;
+    control.bind_pubkey(pubkey.to_bytes());
+    if let Some(owner) = crate::api::relay_members::extract_nip_oa_owner(
+        pubkey.as_bytes(),
+        auth_tag_json.as_deref(),
+        Some(signed_auth_created_at),
+    ) {
+        control.bind_owner(owner.to_bytes());
+    }
 
     if crate::api::relay_members::enforce_relay_membership(
         &state,
@@ -259,40 +279,117 @@ async fn handle_active_audio_connection(
     .is_err()
     {
         warn!(channel_id = %channel_id, pubkey = %pubkey_hex, "audio: relay membership denied");
-        let _ = ws_send
-            .send(WsMessage::Text(
+        let _ = send_or_cancel(
+            &mut ws_send,
+            WsMessage::Text(
                 serde_json::json!({"type": "error", "message": "restricted: not a relay member"})
                     .to_string()
                     .into(),
-            ))
-            .await;
+            ),
+            &cancel,
+            &disconnect_reason,
+        )
+        .await;
         return;
     }
 
+    // Bind before writer-authoritative final admission (upstream #8005). A ban/removal
+    // before this bind is visible to these reads; one after it finds the cancellation token.
+    let owner = match crate::handlers::auth::admitted_owner(
+        &state,
+        tenant.community(),
+        pubkey,
+        crate::api::relay_members::extract_nip_oa_owner(
+            pubkey.as_bytes(),
+            auth_tag_json.as_deref(),
+            Some(signed_auth_created_at),
+        ),
+    )
+    .await
+    {
+        Ok(owner) => owner,
+        Err(reason) => {
+            let _ = send_or_cancel(
+                &mut ws_send,
+                WsMessage::Text(
+                    serde_json::json!({"type":"error","message":reason})
+                        .to_string()
+                        .into(),
+                ),
+                &cancel,
+                &disconnect_reason,
+            )
+            .await;
+            return;
+        }
+    };
+    control.bind_pubkey(pubkey.to_bytes());
+    if let Some(owner) = owner {
+        control.bind_owner(owner);
+    }
+    if let Some(reason) = crate::handlers::auth::final_admission_denial(
+        &state,
+        tenant.community(),
+        pubkey,
+        auth_tag_json.as_deref(),
+        Some(signed_auth_created_at),
+    )
+    .await
+    {
+        let _ = send_or_cancel(
+            &mut ws_send,
+            WsMessage::Text(
+                serde_json::json!({"type":"error","message":reason})
+                    .to_string()
+                    .into(),
+            ),
+            &cancel,
+            &disconnect_reason,
+        )
+        .await;
+        let _ = send_or_cancel(
+            &mut ws_send,
+            WsMessage::Close(Some(axum::extract::ws::CloseFrame {
+                code: axum::extract::ws::close_code::POLICY,
+                reason: "access revoked".into(),
+            })),
+            &cancel,
+            &disconnect_reason,
+        )
+        .await;
+        return;
+    }
+    if cancel.is_cancelled() {
+        return;
+    }
+
+    let mut guard =
+        AudioAdmissionGuard::new(state.audio_rooms.clone(), tenant.community(), channel_id);
+    async {
     // ── Step 3: membership check / auto-add ───────────────────────────────────
-    let parent_id_for_event = match ensure_membership(
+    let parent_id_for_event = match settle_on_cancel(&mut ws_send, &cancel, &disconnect_reason, ensure_membership(
         &state,
         &tenant,
         channel_id,
         &pubkey_bytes,
         parent_channel_id,
-    )
+    ))
     .await
     {
         Ok(parent_id) => parent_id,
         Err(e) => {
             warn!(channel_id = %channel_id, pubkey = %pubkey_hex, "audio membership denied: {e}");
-            let _ = ws_send
-                .send(WsMessage::Text(
+            let _ = send_or_cancel(&mut ws_send, WsMessage::Text(
                     serde_json::json!({"type":"error","message":"not a member"})
                         .to_string()
                         .into(),
-                ))
+                ), &cancel, &disconnect_reason)
                 .await;
             return;
         }
     };
 
+    if cancel.is_cancelled() { close_bounded(&mut ws_send, &disconnect_reason).await; return; }
     // Huddle cross-pod routing (mesh) OR single-pod guardrail.
     //
     // When the mesh is live (`state.mesh()` is `Some`), a huddle can span pods:
@@ -310,12 +407,10 @@ async fn handle_active_audio_connection(
     // until `add_peer` succeeds, then installed in the owner registry so the
     // renewer's lifetime matches the room's, not this connection's failure
     // paths (archived channel, version reject, room full) which return early.
-    let mut acquired_lease: Option<crate::audio::join::HuddleLease> = None;
     match state.mesh() {
         Some(mesh) => {
             if mesh.owners.is_draining() {
-                let _ = ws_send
-                    .send(WsMessage::Text(
+                let _ = send_or_cancel(&mut ws_send, WsMessage::Text(
                         serde_json::json!({
                             "type": "error",
                             "code": "huddle_relay_draining",
@@ -323,21 +418,22 @@ async fn handle_active_audio_connection(
                         })
                         .to_string()
                         .into(),
-                    ))
+                    ), &cancel, &disconnect_reason)
                     .await;
                 return;
             }
-            match crate::audio::join::resolve_join_owner_ready(
+            match settle_on_cancel(&mut ws_send, &cancel, &disconnect_reason, crate::audio::join::resolve_join_owner_ready(
                 &mesh.directory,
                 tenant.community(),
                 channel_id,
                 mesh.local_runtime_id,
                 &mesh.owners,
-            )
+            ))
             .await
             {
                 Ok(resolved) => {
-                    acquired_lease = resolved.acquired;
+                    guard.lease = resolved.acquired;
+                    guard.directory = Some(Arc::new(mesh.directory.clone()));
                     pending_remote = Some(resolved.outcome);
                 }
                 Err(e) => {
@@ -346,8 +442,7 @@ async fn handle_active_audio_connection(
                         pubkey = %pubkey_hex,
                         "huddle join rejected by fence: {e}"
                     );
-                    let _ = ws_send
-                        .send(WsMessage::Text(
+                    let _ = send_or_cancel(&mut ws_send, WsMessage::Text(
                             serde_json::json!({
                                 "type": "error",
                                 "code": "join_rejected",
@@ -355,7 +450,7 @@ async fn handle_active_audio_connection(
                             })
                             .to_string()
                             .into(),
-                        ))
+                        ), &cancel, &disconnect_reason)
                         .await;
                     return;
                 }
@@ -368,8 +463,7 @@ async fn handle_active_audio_connection(
                     pubkey = %pubkey_hex,
                     "huddle audio unavailable under horizontal scaling — rejecting join"
                 );
-                let _ = ws_send
-                    .send(WsMessage::Text(
+                let _ = send_or_cancel(&mut ws_send, WsMessage::Text(
                         serde_json::json!({
                             "type": "error",
                             "code": "huddle_audio_unavailable",
@@ -377,16 +471,19 @@ async fn handle_active_audio_connection(
                         })
                         .to_string()
                         .into(),
-                    ))
+                    ), &cancel, &disconnect_reason)
                     .await;
                 return;
             }
         }
     }
 
+    if cancel.is_cancelled() { close_bounded(&mut ws_send, &disconnect_reason).await; return; }
     let room = state
         .audio_rooms
         .get_or_create(tenant.community(), channel_id);
+
+    guard.room = Some(room.clone());
 
     // Re-check archived status after obtaining the room. This closes the
     // cross-boundary race: a joiner that passed ensure_membership before
@@ -394,15 +491,14 @@ async fn handle_active_audio_connection(
     // get_or_create (the old room was already cleaned up). This DB check
     // catches that case. The room-level ended flag (checked inside add_peer)
     // handles the same-room case.
-    match state.db.get_channel(tenant.community(), channel_id).await {
+    match settle_on_cancel(&mut ws_send, &cancel, &disconnect_reason, state.db.get_channel(tenant.community(), channel_id)).await {
         Ok(ch) if ch.archived_at.is_some() => {
             debug!(channel_id = %channel_id, "channel archived before room join");
-            let _ = ws_send
-                .send(WsMessage::Text(
+            let _ = send_or_cancel(&mut ws_send, WsMessage::Text(
                     serde_json::json!({"type":"error","message":"huddle has ended"})
                         .to_string()
                         .into(),
-                ))
+                ), &cancel, &disconnect_reason)
                 .await;
             state
                 .audio_rooms
@@ -419,6 +515,7 @@ async fn handle_active_audio_connection(
         Ok(_) => {} // Channel exists and is not archived — proceed.
     }
 
+    if cancel.is_cancelled() { close_bounded(&mut ws_send, &disconnect_reason).await; return; }
     // Reject unsupported future versions up-front so we don't accidentally
     // pin a room to a version we can't speak. Versions 1..=CURRENT are OK.
     let requested_version = auth_msg.protocol_version;
@@ -430,8 +527,7 @@ async fn handle_active_audio_connection(
             current = CURRENT_PROTOCOL_VERSION,
             "audio: client requested unsupported protocol version"
         );
-        let _ = ws_send
-            .send(WsMessage::Text(
+        let _ = send_or_cancel(&mut ws_send, WsMessage::Text(
                 serde_json::json!({
                     "type": "error",
                     "code": "unsupported_version",
@@ -442,7 +538,7 @@ async fn handle_active_audio_connection(
                 })
                 .to_string()
                 .into(),
-            ))
+            ), &cancel, &disconnect_reason)
             .await;
         return;
     }
@@ -450,8 +546,6 @@ async fn handle_active_audio_connection(
     // Remote registration happens before ingress admission. The owner-assigned
     // index is therefore the only index this client ever has; no frame or
     // `joined` message can escape with an ingress-local placeholder.
-    let mut remote_session: Option<crate::audio::join::RemoteHuddleSession> = None;
-    let mut remote_stream: Option<buzz_relay_mesh::MeshStream> = None;
     let mut remote_fence: Option<Arc<crate::audio::mesh::GenerationFloor>> = None;
     if let (Some(mesh), Some(crate::audio::join::JoinOutcome::RemoteOwner { .. })) =
         (state.mesh(), pending_remote)
@@ -464,7 +558,7 @@ async fn handle_active_audio_connection(
         else {
             unreachable!("matched RemoteOwner above");
         };
-        match crate::audio::join::dial_remote_owner(
+        match settle_on_cancel(&mut ws_send, &cancel, &disconnect_reason, crate::audio::join::dial_remote_owner(
             Arc::clone(&mesh.transport),
             mesh.local_runtime_id,
             owner_runtime_id,
@@ -472,20 +566,19 @@ async fn handle_active_audio_connection(
             tenant.community(),
             pubkey_hex.clone(),
             requested_version,
-        )
+        ))
         .await
         {
             Ok((session, stream)) => {
-                remote_session = Some(session);
-                remote_stream = Some(stream);
+                guard.remote_session = Some(session);
+                guard.remote_stream = Some(stream);
                 remote_fence = Some(Arc::clone(&mesh.audio_fence));
             }
             Err(crate::audio::join::DialError::Rejected(reason)) => {
                 warn!(channel_id = %channel_id, pubkey = %pubkey_hex, "huddle owner rejected registration: {reason:?}");
-                let _ = ws_send
-                    .send(WsMessage::Text(
+                let _ = send_or_cancel(&mut ws_send, WsMessage::Text(
                         remote_rejection_ws_error(&reason).to_string().into(),
-                    ))
+                    ), &cancel, &disconnect_reason)
                     .await;
                 state
                     .audio_rooms
@@ -494,15 +587,14 @@ async fn handle_active_audio_connection(
             }
             Err(crate::audio::join::DialError::Mesh(e)) => {
                 warn!(channel_id = %channel_id, pubkey = %pubkey_hex, "huddle owner registration failed: {e}");
-                let _ = ws_send
-                    .send(WsMessage::Text(
+                let _ = send_or_cancel(&mut ws_send, WsMessage::Text(
                         serde_json::json!({
                             "type": "error", "code": "huddle_owner_unreachable",
                             "message": "could not reach the huddle owner"
                         })
                         .to_string()
                         .into(),
-                    ))
+                    ), &cancel, &disconnect_reason)
                     .await;
                 state
                     .audio_rooms
@@ -512,7 +604,8 @@ async fn handle_active_audio_connection(
         }
     }
 
-    let admission = if let Some(session) = remote_session.as_ref() {
+    if cancel.is_cancelled() { close_bounded(&mut ws_send, &disconnect_reason).await; return; }
+    let admission = if let Some(session) = guard.remote_session.as_ref() {
         room.add_peer_at_index(pubkey_hex.clone(), requested_version, session.peer_index())
             .map(|(id, _mirror_epoch, audio, ctrl, revision)| {
                 // Report the owner-assigned epoch, not the local mirror's:
@@ -535,55 +628,27 @@ async fn handle_active_audio_connection(
             Ok(v) => v,
             Err(crate::audio::room::AdmissionError::Full) => {
                 warn!(channel_id = %channel_id, "audio room participant capacity reached");
-                let _ = ws_send.send(WsMessage::Text(serde_json::json!({"type":"error","code":"room_full","message":"room participant capacity reached"}).to_string().into())).await;
-                if let (Some(session), Some(stream)) =
-                    (remote_session.as_ref(), remote_stream.as_mut())
-                {
-                    crate::audio::join::send_clean_close(
-                        stream,
-                        session.fenced(),
-                        session.pubkey(),
-                    )
-                    .await;
-                }
+                let _ = send_or_cancel(&mut ws_send, WsMessage::Text(serde_json::json!({"type":"error","code":"room_full","message":"room participant capacity reached"}).to_string().into()), &cancel, &disconnect_reason).await;
                 return;
             }
             Err(crate::audio::room::AdmissionError::Ended) => {
                 debug!(channel_id = %channel_id, "room ended before admission");
-                let _ = ws_send.send(WsMessage::Text(serde_json::json!({"type":"error","code":"room_ended","message":"huddle has ended"}).to_string().into())).await;
-                if let (Some(session), Some(stream)) =
-                    (remote_session.as_ref(), remote_stream.as_mut())
-                {
-                    crate::audio::join::send_clean_close(
-                        stream,
-                        session.fenced(),
-                        session.pubkey(),
-                    )
-                    .await;
-                }
+                let _ = send_or_cancel(&mut ws_send, WsMessage::Text(serde_json::json!({"type":"error","code":"room_ended","message":"huddle has ended"}).to_string().into()), &cancel, &disconnect_reason).await;
                 return;
             }
             Err(crate::audio::room::AdmissionError::VersionMismatch { pinned, requested }) => {
                 info!(channel_id = %channel_id, pubkey = %pubkey_hex, pinned, requested, "audio: protocol version mismatch — upgrade required");
-                let _ = ws_send.send(WsMessage::Text(serde_json::json!({
+                let _ = send_or_cancel(&mut ws_send, WsMessage::Text(serde_json::json!({
                 "type": "error", "code": "upgrade_required",
                 "message": format!("this huddle is using audio protocol v{pinned}; your client requested v{requested}"),
                 "pinned_version": pinned, "requested_version": requested,
-            }).to_string().into())).await;
-                if let (Some(session), Some(stream)) =
-                    (remote_session.as_ref(), remote_stream.as_mut())
-                {
-                    crate::audio::join::send_clean_close(
-                        stream,
-                        session.fenced(),
-                        session.pubkey(),
-                    )
-                    .await;
-                }
+            }).to_string().into()), &cancel, &disconnect_reason).await;
                 return;
             }
         };
 
+    guard.peer = Some(peer_id);
+    if cancel.is_cancelled() { close_bounded(&mut ws_send, &disconnect_reason).await; return; }
     info!(
         channel_id = %channel_id,
         pubkey = %pubkey_hex,
@@ -591,56 +656,10 @@ async fn handle_active_audio_connection(
         "audio peer joined"
     );
 
-    // Owner path: install (or reuse) this room's single lease renewer now that
-    // a peer is admitted, and capture its owner-loss signal. The connection
-    // that won the CAS holds `acquired_lease`; it installs the renewer. A
-    // steady-state owner (an earlier joiner installed it) reuses the room's
-    // existing signal. `owner_lost` drives this connection's own teardown
-    // below; `owner_generation` fences the release on room-empty so a stale
-    // teardown cannot release a newer epoch a re-acquire installed.
-    //
-    // The reuse arm's live entry is guaranteed by `resolve_join_owner_ready`:
-    // it re-resolves until the CAS winner has installed (reuse) or a fresh CAS
-    // wins (acquire), never returning a `LocalOwner` snapshot with a missing
-    // registry entry. So a local owner peer here always gets a real `lost`
-    // watcher — the ownerless split-brain (an owner peer fanning stale media
-    // with no way to observe lease loss, since local WS peers have no per-frame
-    // fence) cannot occur. A `None` on the reuse arm is therefore an invariant
-    // violation, not a benign race; log it loudly rather than proceed silently.
-    let mut owner_lost: Option<CancellationToken> = None;
-    let mut owner_draining: Option<CancellationToken> = None;
-    let mut owner_generation: Option<u64> = None;
-    if let Some(mesh) = state.mesh() {
-        match (pending_remote, acquired_lease.take()) {
-            (Some(crate::audio::join::JoinOutcome::LocalOwner { generation }), Some(lease)) => {
-                let signals =
-                    mesh.owners
-                        .attach_signals(channel_id, Arc::new(mesh.directory.clone()), lease);
-                owner_lost = Some(signals.lost);
-                owner_draining = Some(signals.draining);
-                owner_generation = Some(generation);
-            }
-            (Some(crate::audio::join::JoinOutcome::LocalOwner { generation }), None) => {
-                owner_lost = mesh.owners.lost_for(channel_id);
-                owner_draining = mesh.owners.drain_for(channel_id);
-                owner_generation = Some(generation);
-                if owner_lost.is_none() {
-                    error!(
-                        channel_id = %channel_id,
-                        "huddle owner-ready invariant violated: LocalOwner reuse with no live \
-                         registry entry after resolve_join_owner_ready — owner peer has no \
-                         lease-loss watcher"
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-
     // Remote registration and owner-assigned ingress admission completed above.
 
     let (peers_snapshot, roster_revision): (Vec<serde_json::Value>, u64) = if let Some(session) =
-        remote_session.as_ref()
+        guard.remote_session.as_ref()
     {
         (
                 session
@@ -678,9 +697,8 @@ async fn handle_active_audio_connection(
     })
     .to_string();
 
-    if remote_session.is_some() {
-        if ws_send
-            .send(WsMessage::Text(joined_msg.into()))
+    if guard.remote_session.is_some() {
+        if send_or_cancel(&mut ws_send, WsMessage::Text(joined_msg.into()), &cancel, &disconnect_reason)
             .await
             .is_err()
         {
@@ -695,12 +713,13 @@ async fn handle_active_audio_connection(
     }
 
     // ── Step 6: emit kind:48101 (PARTICIPANT_JOINED) ──────────────────────────
-    let lifecycle_revision = if remote_session.is_some() {
+    let lifecycle_revision = if guard.remote_session.is_some() {
         roster_revision
     } else {
         admission_revision
     };
-    emit_participant_event(
+    guard.note_publication(state.clone(), tenant.clone(), parent_id_for_event, pubkey_hex.clone(), peer_id, guard.remote_session.is_some());
+    settle_on_cancel(&mut ws_send, &cancel, &disconnect_reason, emit_participant_event(
         &state,
         &tenant,
         channel_id,
@@ -711,9 +730,59 @@ async fn handle_active_audio_connection(
             roster_revision: Some(lifecycle_revision),
             admission_id: Some(peer_id),
         },
-    )
-    .await;
+    )).await;
+    if cancel.is_cancelled() { close_bounded(&mut ws_send, &disconnect_reason).await; return; }
 
+    let mut remote_session = guard.remote_session.take();
+    let remote_stream = guard.remote_stream.take();
+    // Only now hand the guarded lease to the normal owner renewer.
+    // Owner path: install (or reuse) this room's single lease renewer now that
+    // a peer is admitted, and capture its owner-loss signal. The connection
+    // that won the CAS holds `acquired_lease`; it installs the renewer. A
+    // steady-state owner (an earlier joiner installed it) reuses the room's
+    // existing signal. `owner_lost` drives this connection's own teardown
+    // below; `owner_generation` fences the release on room-empty so a stale
+    // teardown cannot release a newer epoch a re-acquire installed.
+    //
+    // The reuse arm's live entry is guaranteed by `resolve_join_owner_ready`:
+    // it re-resolves until the CAS winner has installed (reuse) or a fresh CAS
+    // wins (acquire), never returning a `LocalOwner` snapshot with a missing
+    // registry entry. So a local owner peer here always gets a real `lost`
+    // watcher — the ownerless split-brain (an owner peer fanning stale media
+    // with no way to observe lease loss, since local WS peers have no per-frame
+    // fence) cannot occur. A `None` on the reuse arm is therefore an invariant
+    // violation, not a benign race; log it loudly rather than proceed silently.
+    let mut owner_lost: Option<CancellationToken> = None;
+    let mut owner_draining: Option<CancellationToken> = None;
+    let mut owner_generation: Option<u64> = None;
+    if let Some(mesh) = state.mesh() {
+        match (pending_remote, guard.lease.take()) {
+            (Some(crate::audio::join::JoinOutcome::LocalOwner { generation }), Some(lease)) => {
+                let signals =
+                    mesh.owners
+                        .attach_signals(channel_id, Arc::new(mesh.directory.clone()), lease);
+                owner_lost = Some(signals.lost);
+                owner_draining = Some(signals.draining);
+                owner_generation = Some(generation);
+            }
+            (Some(crate::audio::join::JoinOutcome::LocalOwner { generation }), None) => {
+                owner_lost = mesh.owners.lost_for(channel_id);
+                owner_draining = mesh.owners.drain_for(channel_id);
+                owner_generation = Some(generation);
+                if owner_lost.is_none() {
+                    error!(
+                        channel_id = %channel_id,
+                        "huddle owner-ready invariant violated: LocalOwner reuse with no live \
+                         registry entry after resolve_join_owner_ready — owner peer has no \
+                         lease-loss watcher"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    guard.commit();
     let missed_pongs = Arc::new(AtomicU8::new(0));
 
     // Dual-channel pattern (matches connection.rs): data channel for audio,
@@ -976,6 +1045,8 @@ async fn handle_active_audio_connection(
         pubkey = %pubkey_hex,
         "audio peer left"
     );
+    }.await;
+    guard.rollback().await;
 }
 
 /// React to a non-owner huddle teardown signal read off the owner's control
@@ -1160,30 +1231,27 @@ async fn send_loop<S>(
     S: futures_util::Sink<WsMessage> + Unpin,
 {
     loop {
-        // Priority: drain all pending control frames before data.
-        while let Ok(ctrl_msg) = ctrl_rx.try_recv() {
-            if ws_send.send(ctrl_msg).await.is_err() {
-                return;
+        let message = if let Ok(message) = ctrl_rx.try_recv() {
+            message
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                Some(message) = ctrl_rx.recv() => message,
+                Some(message) = data_rx.recv() => message,
             }
-        }
-
+        };
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => {
-                let close = disconnect_reason
-                    .borrow()
-                    .map_or(WsMessage::Close(None), |reason| reason.close_message());
-                let _ = ws_send.send(close).await;
-                break;
-            }
-            Some(ctrl_msg) = ctrl_rx.recv() => {
-                if ws_send.send(ctrl_msg).await.is_err() { break; }
-            }
-            Some(msg) = data_rx.recv() => {
-                if ws_send.send(msg).await.is_err() { break; }
-            }
+            _ = cancel.cancelled() => break,
+            result = ws_send.send(message) => if result.is_err() { return; },
         }
     }
+    let close = disconnect_reason
+        .borrow()
+        .map_or(WsMessage::Close(None), |reason| reason.close_message());
+    // A receiver that never reads must not retain an authenticated server connection indefinitely.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), ws_send.send(close)).await;
 }
 
 // Bridges the room's mpsc channel to the WS send channel.
@@ -1681,6 +1749,65 @@ mod tests {
             }
             other => panic!("expected one 1008 deletion close, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn live_revoke_interrupts_a_stalled_audio_writer() {
+        struct Stalled(Arc<tokio::sync::Notify>);
+        impl futures_util::Sink<WsMessage> for Stalled {
+            type Error = std::io::Error;
+            fn poll_ready(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                self.0.notify_one();
+                std::task::Poll::Pending
+            }
+            fn start_send(self: std::pin::Pin<&mut Self>, _: WsMessage) -> Result<(), Self::Error> {
+                unreachable!()
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Pending
+            }
+            fn poll_close(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Result<(), Self::Error>> {
+                std::task::Poll::Pending
+            }
+        }
+        let blocked = Arc::new(tokio::sync::Notify::new());
+        let (data_tx, data_rx) = mpsc::channel(1);
+        let (_ctrl_tx, ctrl_rx) = mpsc::channel(1);
+        data_tx
+            .send(WsMessage::Binary(vec![1].into()))
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let control = CommunityConnectionControl::new(cancel.clone());
+        control.bind_pubkey([1; 32]);
+        let registry = crate::state::CommunityConnectionRegistry::new();
+        let community = buzz_core::CommunityId::from_uuid(Uuid::new_v4());
+        let reason = control.disconnect_reason();
+        let _guard = registry.register(Uuid::new_v4(), community, control);
+        let send = tokio::spawn(send_loop(
+            Stalled(blocked.clone()),
+            data_rx,
+            ctrl_rx,
+            cancel.clone(),
+            reason,
+        ));
+        tokio::time::timeout(Duration::from_secs(1), blocked.notified())
+            .await
+            .unwrap();
+        assert_eq!(registry.disconnect_pubkey(community, &[1; 32]), 1);
+        tokio::time::timeout(Duration::from_secs(2), send)
+            .await
+            .expect("revoked writer must release the socket even when peer never reads")
+            .unwrap();
     }
 
     #[tokio::test]

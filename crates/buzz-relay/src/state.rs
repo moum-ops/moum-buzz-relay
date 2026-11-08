@@ -36,6 +36,36 @@ use crate::subscription::SubscriptionRegistry;
 
 pub(crate) type ScopedPubkeyKey = (CommunityId, [u8; 32]);
 
+// Reserved server-only legacy conn-control representation. Public moderation reason tags
+// never reach this field: ban/remove/self-leave supply their own fixed denial reasons.
+const OWNER_RECORDED_REASON: &str = "auth-required: agent owner recorded; reconnect";
+const OWNER_RECORDED_EVENT_ID: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisconnectIntent {
+    RevokeAll,
+    RebindUnowned,
+}
+impl DisconnectIntent {
+    fn control_reason<'a>(self, event_id: &str, reason: &'a str) -> &'a str {
+        if self == Self::RebindUnowned {
+            OWNER_RECORDED_REASON
+        } else if Self::from_control(event_id, reason) == Self::RebindUnowned {
+            // Even a future normal caller cannot serialize the privileged reserved pair.
+            "blocked: access revoked"
+        } else {
+            reason
+        }
+    }
+    fn from_control(event_id: &str, reason: &str) -> Self {
+        if event_id == OWNER_RECORDED_EVENT_ID && reason == OWNER_RECORDED_REASON {
+            Self::RebindUnowned
+        } else {
+            Self::RevokeAll
+        }
+    }
+}
+
 /// Why a community-bound socket is being asked to stop.
 ///
 /// Only deletion is externally attributed today. Ordinary lifecycle exits keep
@@ -44,11 +74,16 @@ pub(crate) type ScopedPubkeyKey = (CommunityId, [u8; 32]);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommunityDisconnectReason {
     CommunityDeleted,
+    AccessRevoked,
 }
 
 impl CommunityDisconnectReason {
     pub(crate) fn close_message(self) -> WsMessage {
         match self {
+            Self::AccessRevoked => WsMessage::Close(Some(axum::extract::ws::CloseFrame {
+                code: axum::extract::ws::close_code::POLICY,
+                reason: WsUtf8Bytes::from_static("access revoked"),
+            })),
             Self::CommunityDeleted => WsMessage::Close(Some(axum::extract::ws::CloseFrame {
                 code: axum::extract::ws::close_code::POLICY,
                 reason: WsUtf8Bytes::from_static("community deleted"),
@@ -62,12 +97,19 @@ impl CommunityDisconnectReason {
 pub(crate) struct CommunityConnectionControl {
     cancel: CancellationToken,
     reason_tx: watch::Sender<Option<CommunityDisconnectReason>>,
+    pubkey: Arc<std::sync::OnceLock<[u8; 32]>>,
+    owner: Arc<std::sync::OnceLock<[u8; 32]>>,
 }
 
 impl CommunityConnectionControl {
     pub(crate) fn new(cancel: CancellationToken) -> Self {
         let (reason_tx, _reason_rx) = watch::channel(None);
-        Self { cancel, reason_tx }
+        Self {
+            cancel,
+            reason_tx,
+            pubkey: Arc::default(),
+            owner: Arc::default(),
+        }
     }
 
     pub(crate) fn cancellation_token(&self) -> CancellationToken {
@@ -78,6 +120,32 @@ impl CommunityConnectionControl {
         self.reason_tx.subscribe()
     }
 
+    pub(crate) fn bind_pubkey(&self, pubkey: [u8; 32]) {
+        let _ = self.pubkey.set(pubkey);
+    }
+    pub(crate) fn bind_owner(&self, owner: [u8; 32]) {
+        let _ = self.owner.set(owner);
+    }
+    fn matches_revocation(&self, key: &[u8]) -> bool {
+        self.pubkey
+            .get()
+            .is_some_and(|value| value.as_slice() == key)
+            || self
+                .owner
+                .get()
+                .is_some_and(|value| value.as_slice() == key)
+    }
+    fn revoke_access(&self) {
+        self.reason_tx.send_if_modified(|current| {
+            if current.is_none() {
+                *current = Some(CommunityDisconnectReason::AccessRevoked);
+                true
+            } else {
+                false
+            }
+        });
+        self.cancel.cancel();
+    }
     fn disconnect_community(&self) {
         self.reason_tx
             .send_replace(Some(CommunityDisconnectReason::CommunityDeleted));
@@ -107,6 +175,9 @@ struct ConnEntry {
     backpressure_count: Arc<AtomicU8>,
     subscriptions: ConnectionSubscriptions,
     authenticated_pubkey: Arc<std::sync::RwLock<Option<Vec<u8>>>>,
+    admitted_owner: std::sync::OnceLock<[u8; 32]>,
+    // Verified delegation identity is independent of the immutable stored-owner result.
+    proven_owner: std::sync::OnceLock<[u8; 32]>,
     grace_limit: u8,
 }
 
@@ -159,6 +230,29 @@ impl CommunityConnectionRegistry {
             }
         }
         closed
+    }
+
+    /// Upstream #8005: a revocation matches the proven principal or its recorded owner.
+    pub fn disconnect_pubkey(&self, community: CommunityId, key: &[u8]) -> usize {
+        self.disconnect_with_intent(community, key, DisconnectIntent::RevokeAll)
+    }
+    fn disconnect_with_intent(
+        &self,
+        community: CommunityId,
+        key: &[u8],
+        intent: DisconnectIntent,
+    ) -> usize {
+        let mut count = 0;
+        for entry in self.connections.iter() {
+            if entry.value().0 == community
+                && entry.value().1.matches_revocation(key)
+                && (intent == DisconnectIntent::RevokeAll || entry.value().1.owner.get().is_none())
+            {
+                entry.value().1.revoke_access();
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Returns the distinct communities with live sockets on this pod.
@@ -282,6 +376,8 @@ impl ConnectionManager {
                 backpressure_count,
                 subscriptions,
                 authenticated_pubkey: Arc::new(std::sync::RwLock::new(None)),
+                admitted_owner: std::sync::OnceLock::new(),
+                proven_owner: std::sync::OnceLock::new(),
                 grace_limit,
             },
         );
@@ -310,6 +406,18 @@ impl ConnectionManager {
             if let Ok(mut slot) = entry.authenticated_pubkey.write() {
                 *slot = Some(pubkey_bytes);
             }
+        }
+    }
+
+    pub(crate) fn set_proven_owner(&self, conn_id: Uuid, owner: [u8; 32]) {
+        if let Some(entry) = self.connections.get(&conn_id) {
+            let _ = entry.proven_owner.set(owner);
+        }
+    }
+
+    pub(crate) fn set_admitted_owner(&self, conn_id: Uuid, owner: [u8; 32]) {
+        if let Some(entry) = self.connections.get(&conn_id) {
+            let _ = entry.admitted_owner.set(owner);
         }
     }
 
@@ -375,13 +483,42 @@ impl ConnectionManager {
         event_id: &str,
         reason: &str,
     ) -> usize {
+        self.disconnect_with_intent(
+            community,
+            pubkey,
+            event_id,
+            reason,
+            DisconnectIntent::RevokeAll,
+        )
+    }
+    fn disconnect_with_intent(
+        &self,
+        community: CommunityId,
+        pubkey: &[u8],
+        event_id: &str,
+        reason: &str,
+        intent: DisconnectIntent,
+    ) -> usize {
         let frame = crate::protocol::RelayMessage::ok(event_id, false, reason);
         let mut closed = 0usize;
-        for conn_id in self.connection_ids_for_pubkey_in_community(community, pubkey) {
-            if let Some(entry) = self.connections.get(&conn_id) {
-                if entry.community_id != community {
-                    continue;
-                }
+        for entry in self.connections.iter() {
+            let principal = entry
+                .authenticated_pubkey
+                .read()
+                .is_ok_and(|value| value.as_deref() == Some(pubkey));
+            let owner = entry
+                .admitted_owner
+                .get()
+                .is_some_and(|value| value.as_slice() == pubkey);
+            let proven_owner = entry
+                .proven_owner
+                .get()
+                .is_some_and(|value| value.as_slice() == pubkey);
+            if entry.community_id == community
+                && (principal || owner || proven_owner)
+                && (intent == DisconnectIntent::RevokeAll
+                    || (entry.admitted_owner.get().is_none() && entry.proven_owner.get().is_none()))
+            {
                 // Best-effort delivery: a full control buffer still gets the
                 // close via cancel below, just without the reason frame.
                 let _ = entry
@@ -1146,6 +1283,90 @@ impl AppState {
         }
     }
 
+    /// Adapted from a38707d35: root and audio share the same tenant-fenced local fan-out.
+    pub fn disconnect_pubkey_local(
+        &self,
+        community: CommunityId,
+        key: &[u8],
+        event_id: &str,
+        reason: &str,
+    ) -> usize {
+        self.disconnect_local_with_intent(
+            community,
+            key,
+            event_id,
+            reason,
+            DisconnectIntent::RevokeAll,
+        )
+    }
+    fn disconnect_local_with_intent(
+        &self,
+        community: CommunityId,
+        key: &[u8],
+        event_id: &str,
+        reason: &str,
+        intent: DisconnectIntent,
+    ) -> usize {
+        self.conn_manager
+            .disconnect_with_intent(community, key, event_id, reason, intent)
+            + self
+                .community_connections
+                .disconnect_with_intent(community, key, intent)
+    }
+    /// Decode only the existing server-reserved owner-record notification at the Redis seam.
+    pub fn disconnect_pubkey_control_local(
+        &self,
+        community: CommunityId,
+        key: &[u8],
+        event_id: &str,
+        reason: &str,
+    ) -> usize {
+        self.disconnect_local_with_intent(
+            community,
+            key,
+            event_id,
+            reason,
+            DisconnectIntent::from_control(event_id, reason),
+        )
+    }
+    /// Rebind older sockets whose admission predates the first immutable owner linkage.
+    pub fn rebind_unowned_agent_clusterwide(&self, tenant: &TenantContext, key: &[u8]) -> usize {
+        let closed = self.disconnect_local_with_intent(
+            tenant.community(),
+            key,
+            OWNER_RECORDED_EVENT_ID,
+            OWNER_RECORDED_REASON,
+            DisconnectIntent::RebindUnowned,
+        );
+        self.publish_pubkey_disconnect(
+            tenant,
+            key,
+            OWNER_RECORDED_EVENT_ID,
+            OWNER_RECORDED_REASON,
+            DisconnectIntent::RebindUnowned,
+        );
+        closed
+    }
+    /// Close this principal and its owned agents across root/audio sockets and relay pods.
+    pub async fn revoke_live_access(
+        &self,
+        tenant: &TenantContext,
+        key: &[u8],
+        event_id: &str,
+        reason: &str,
+    ) -> Result<usize, String> {
+        let mut closed = self.disconnect_pubkey_clusterwide(tenant, key, event_id, reason);
+        for agent in self
+            .db
+            .list_agents_for_owner(tenant.community(), key)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            closed += self.disconnect_pubkey_clusterwide(tenant, &agent, event_id, reason);
+        }
+        Ok(closed)
+    }
+
     /// Enforce a live ban cluster-wide: close this pod's sockets for `pubkey`
     /// now (fenced to `tenant`'s community) and fan the same disconnect out to
     /// every other pod over the conn-control Redis channel.
@@ -1170,10 +1391,25 @@ impl AppState {
         event_id: &str,
         reason: &str,
     ) -> usize {
-        let closed =
-            self.conn_manager
-                .disconnect_pubkey(tenant.community(), pubkey, event_id, reason);
-
+        let closed = self.disconnect_pubkey_local(tenant.community(), pubkey, event_id, reason);
+        self.publish_pubkey_disconnect(
+            tenant,
+            pubkey,
+            event_id,
+            reason,
+            DisconnectIntent::RevokeAll,
+        );
+        closed
+    }
+    fn publish_pubkey_disconnect(
+        &self,
+        tenant: &TenantContext,
+        pubkey: &[u8],
+        event_id: &str,
+        reason: &str,
+        intent: DisconnectIntent,
+    ) {
+        let reason = intent.control_reason(event_id, reason);
         // The banning pod re-receives its own publish through the subscriber and
         // no-ops (its local sockets are already closed above) — intentional; do
         // not add origin-suppression, it buys nothing.
@@ -1193,8 +1429,6 @@ impl AppState {
                 tracing::warn!("Failed to publish conn-control disconnect: {e}");
             }
         });
-
-        closed
     }
 
     /// Disconnect a community locally and publish the command to every relay pod.
@@ -1549,6 +1783,210 @@ mod tests {
             cancel.is_cancelled(),
             "shared counter reached limit via mixed path"
         );
+    }
+
+    #[test]
+    fn live_revoke_owner_rebind_reserved_wire_is_exact_and_fail_closed() {
+        assert_eq!(
+            DisconnectIntent::from_control(OWNER_RECORDED_EVENT_ID, OWNER_RECORDED_REASON),
+            DisconnectIntent::RebindUnowned
+        );
+        let normal_reason = DisconnectIntent::RevokeAll
+            .control_reason(OWNER_RECORDED_EVENT_ID, OWNER_RECORDED_REASON);
+        assert_eq!(
+            DisconnectIntent::from_control(OWNER_RECORDED_EVENT_ID, normal_reason),
+            DisconnectIntent::RevokeAll
+        );
+
+        for (event, reason) in [
+            ("", OWNER_RECORDED_REASON),
+            ("1", OWNER_RECORDED_REASON),
+            (
+                "1111111111111111111111111111111111111111111111111111111111111111",
+                OWNER_RECORDED_REASON,
+            ),
+            (
+                OWNER_RECORDED_EVENT_ID,
+                "auth-required: agent owner recorded; reconnect ",
+            ),
+            (
+                OWNER_RECORDED_EVENT_ID,
+                "blocked: auth-required: agent owner recorded; reconnect",
+            ),
+            (
+                OWNER_RECORDED_EVENT_ID,
+                "restricted: you were removed from this relay",
+            ),
+            (
+                OWNER_RECORDED_EVENT_ID,
+                "blocked: you are banned from this community",
+            ),
+        ] {
+            assert_eq!(
+                DisconnectIntent::from_control(event, reason),
+                DisconnectIntent::RevokeAll
+            );
+        }
+    }
+
+    #[test]
+    fn live_revoke_owner_rebind_preserves_proven_pending_audio_but_ban_cannot() {
+        let registry = CommunityConnectionRegistry::new();
+        let community = CommunityId::from_uuid(Uuid::nil());
+        let old = CancellationToken::new();
+        let proven = CancellationToken::new();
+        let older = CommunityConnectionControl::new(old.clone());
+        older.bind_pubkey([2; 32]);
+        let current = CommunityConnectionControl::new(proven.clone());
+        current.bind_pubkey([2; 32]);
+        current.bind_owner([1; 32]);
+        let _guards = [
+            registry.register(Uuid::new_v4(), community, older),
+            registry.register(Uuid::new_v4(), community, current),
+        ];
+        assert_eq!(
+            registry.disconnect_with_intent(community, &[2; 32], DisconnectIntent::RebindUnowned),
+            1
+        );
+        assert!(old.is_cancelled());
+        assert!(!proven.is_cancelled());
+        assert_eq!(registry.disconnect_pubkey(community, &[2; 32]), 2);
+        assert!(proven.is_cancelled());
+    }
+
+    #[test]
+    fn live_revoke_owner_rebind_preserves_pending_root_but_normal_reason_injection_cannot() {
+        let (manager, id, _rx, _controls, cancel, _) = setup_conn(4);
+        manager.set_authenticated_pubkey(id, vec![2; 32]);
+        manager.set_proven_owner(id, [3; 32]);
+        // A different stored first-writer owner remains independently bound.
+        manager.set_admitted_owner(id, [1; 32]);
+        assert_eq!(
+            manager.connections.get(&id).unwrap().admitted_owner.get(),
+            Some(&[1; 32])
+        );
+        assert_eq!(
+            manager.connections.get(&id).unwrap().proven_owner.get(),
+            Some(&[3; 32])
+        );
+        let community = CommunityId::from_uuid(Uuid::nil());
+        assert_eq!(
+            manager.disconnect_with_intent(
+                community,
+                &[2; 32],
+                OWNER_RECORDED_EVENT_ID,
+                OWNER_RECORDED_REASON,
+                DisconnectIntent::RebindUnowned
+            ),
+            0
+        );
+        assert!(!cancel.is_cancelled());
+        // Normal local revocation never decodes reason: even the complete reserved pair is unconditional.
+        assert_eq!(
+            manager.disconnect_pubkey(
+                community,
+                &[2; 32],
+                OWNER_RECORDED_EVENT_ID,
+                OWNER_RECORDED_REASON
+            ),
+            1
+        );
+        assert!(cancel.is_cancelled());
+        let (old, old_id, _rx, _controls, old_cancel, _) = setup_conn(4);
+        old.set_authenticated_pubkey(old_id, vec![2; 32]);
+        assert_eq!(
+            old.disconnect_with_intent(
+                community,
+                &[2; 32],
+                OWNER_RECORDED_EVENT_ID,
+                OWNER_RECORDED_REASON,
+                DisconnectIntent::RebindUnowned
+            ),
+            1
+        );
+        assert!(old_cancel.is_cancelled());
+    }
+
+    #[test]
+    fn live_revoke_pending_proven_owner_and_stored_owner_each_remain_revocable() {
+        for key in [[1; 32], [3; 32]] {
+            let (manager, id, _rx, _controls, cancel, _) = setup_conn(4);
+            manager.set_authenticated_pubkey(id, vec![2; 32]);
+            manager.set_proven_owner(id, [3; 32]);
+            manager.set_admitted_owner(id, [1; 32]);
+            assert_eq!(
+                manager.disconnect_pubkey(
+                    CommunityId::from_uuid(Uuid::nil()),
+                    &key,
+                    "ban-event",
+                    "blocked: you are banned from this community"
+                ),
+                1
+            );
+            assert!(cancel.is_cancelled());
+        }
+    }
+
+    #[test]
+    fn live_revoke_registry_matches_principal_owner_and_tenant_only() {
+        let registry = CommunityConnectionRegistry::new();
+        let a = CommunityId::from_uuid(Uuid::from_u128(0xa));
+        let b = CommunityId::from_uuid(Uuid::from_u128(0xb));
+        let principal = CancellationToken::new();
+        let agent = CancellationToken::new();
+        let unrelated = CancellationToken::new();
+        let other_tenant = CancellationToken::new();
+        let direct = CommunityConnectionControl::new(principal.clone());
+        direct.bind_pubkey([1; 32]);
+        let owned = CommunityConnectionControl::new(agent.clone());
+        owned.bind_pubkey([2; 32]);
+        owned.bind_owner([1; 32]);
+        let other = CommunityConnectionControl::new(unrelated.clone());
+        other.bind_pubkey([3; 32]);
+        let outside = CommunityConnectionControl::new(other_tenant.clone());
+        outside.bind_pubkey([1; 32]);
+        let _guards = [
+            registry.register(Uuid::new_v4(), a, direct),
+            registry.register(Uuid::new_v4(), a, owned),
+            registry.register(Uuid::new_v4(), a, other),
+            registry.register(Uuid::new_v4(), b, outside),
+        ];
+        assert_eq!(registry.disconnect_pubkey(a, &[1; 32]), 2);
+        assert!(principal.is_cancelled());
+        assert!(agent.is_cancelled());
+        assert!(!unrelated.is_cancelled());
+        assert!(!other_tenant.is_cancelled());
+    }
+
+    #[test]
+    fn live_revoke_does_not_overwrite_an_existing_terminal_reason() {
+        let control = CommunityConnectionControl::new(CancellationToken::new());
+        control.bind_pubkey([1; 32]);
+        let reason = control.disconnect_reason();
+        control.disconnect_community();
+        control.revoke_access();
+        assert_eq!(
+            *reason.borrow(),
+            Some(CommunityDisconnectReason::CommunityDeleted)
+        );
+    }
+
+    #[test]
+    fn root_live_revoke_matches_recorded_owner_even_for_direct_agent_membership() {
+        let (manager, id, _rx, mut controls, cancel, _) = setup_conn(4);
+        manager.set_authenticated_pubkey(id, vec![2; 32]);
+        manager.set_admitted_owner(id, [1; 32]);
+        assert_eq!(
+            manager.disconnect_pubkey(
+                CommunityId::from_uuid(Uuid::nil()),
+                &[1; 32],
+                &"0".repeat(64),
+                "blocked"
+            ),
+            1
+        );
+        assert!(cancel.is_cancelled());
+        assert!(controls.try_recv().is_ok());
     }
 
     #[tokio::test]

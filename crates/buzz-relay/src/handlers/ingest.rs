@@ -2273,6 +2273,26 @@ async fn ingest_event_inner(
         )));
     }
 
+    // Bans precede every early-return mutation path (upstream #8005). Timeouts retain
+    // their original report/admin exemptions below; effective bans include agent owners.
+    match state
+        .db
+        .moderation_restriction_state(tenant.community(), auth.pubkey().as_bytes())
+        .await
+    {
+        Ok(restriction) if restriction.banned => {
+            return Err(IngestError::AuthFailed(
+                "blocked: you are banned from this community".into(),
+            ))
+        }
+        Ok(_) => {}
+        Err(_) => {
+            return Err(IngestError::Internal(
+                "error: internal error checking restriction state".into(),
+            ))
+        }
+    }
+
     // Command kinds are routed AFTER signature verification, timestamp check,
     // pubkey/auth match, and scope validation — never before.
     if buzz_core::kind::is_command_kind(kind_u32) {
@@ -2630,6 +2650,14 @@ async fn ingest_event_inner(
             }
         }
 
+        let revoked = state
+            .revoke_live_access(
+                tenant,
+                &event.pubkey.to_bytes(),
+                &event.id.to_hex(),
+                "restricted: you left this relay",
+            )
+            .await;
         // Publish NIP-43 announcements — fire-and-forget.
         if let Err(e) =
             crate::handlers::side_effects::publish_nip43_member_removed(tenant, state, &sender_hex)
@@ -2645,6 +2673,9 @@ async fn ingest_event_inner(
 
         info!(pubkey = %sender_hex, "relay member left via NIP-43 leave request");
 
+        revoked.map_err(|e| {
+            IngestError::Internal(format!("member removed but live revoke incomplete: {e}"))
+        })?;
         return Ok(IngestResult {
             event_id: event_id_hex,
             accepted: true,

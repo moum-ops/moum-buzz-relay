@@ -89,16 +89,58 @@ pub mod relay_members {
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
     ) -> Result<MembershipDecision, String> {
+        check_relay_membership_inner(
+            state,
+            community,
+            pubkey_bytes,
+            auth_tag_header,
+            signed_auth_created_at,
+            false,
+        )
+        .await
+    }
+
+    /// Writer-only final admission check after socket identity binding.
+    pub async fn check_relay_membership_authoritative(
+        state: &AppState,
+        community: CommunityId,
+        pubkey_bytes: &[u8],
+        auth_tag_header: Option<&str>,
+        signed_auth_created_at: Option<u64>,
+    ) -> Result<MembershipDecision, String> {
+        check_relay_membership_inner(
+            state,
+            community,
+            pubkey_bytes,
+            auth_tag_header,
+            signed_auth_created_at,
+            true,
+        )
+        .await
+    }
+
+    async fn check_relay_membership_inner(
+        state: &AppState,
+        community: CommunityId,
+        pubkey_bytes: &[u8],
+        auth_tag_header: Option<&str>,
+        signed_auth_created_at: Option<u64>,
+        writer: bool,
+    ) -> Result<MembershipDecision, String> {
         if !state.config.require_relay_membership {
             return Ok(MembershipDecision::OpenRelay);
         }
 
         let pubkey_hex = hex::encode(pubkey_bytes);
-        let is_member = state
-            .db
-            .is_relay_member(community, &pubkey_hex)
-            .await
-            .map_err(|e| format!("relay membership check failed: {e}"))?;
+        let is_member = if writer {
+            state
+                .db
+                .is_relay_member_writer(community, &pubkey_hex)
+                .await
+        } else {
+            state.db.is_relay_member(community, &pubkey_hex).await
+        }
+        .map_err(|e| format!("relay membership check failed: {e}"))?;
         if is_member {
             return Ok(MembershipDecision::Member);
         }
@@ -119,11 +161,12 @@ pub mod relay_members {
                 ) {
                     Ok(owner_pubkey) => {
                         let owner_hex = owner_pubkey.to_hex();
-                        let owner_is_member = state
-                            .db
-                            .is_relay_member(community, &owner_hex)
-                            .await
-                            .map_err(|e| format!("relay membership check (owner) failed: {e}"))?;
+                        let owner_is_member = if writer {
+                            state.db.is_relay_member_writer(community, &owner_hex).await
+                        } else {
+                            state.db.is_relay_member(community, &owner_hex).await
+                        }
+                        .map_err(|e| format!("relay membership check (owner) failed: {e}"))?;
                         if owner_is_member {
                             debug!(
                                 agent = %pubkey_hex,
@@ -161,6 +204,30 @@ pub mod relay_members {
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
     ) -> Result<Option<nostr::PublicKey>, (StatusCode, Json<serde_json::Value>)> {
+        let pubkey = nostr::PublicKey::from_slice(pubkey_bytes)
+            .map_err(|_| super::internal_error("invalid principal"))?;
+        match crate::handlers::auth::community_ban_outcome(
+            state,
+            community,
+            pubkey,
+            auth_tag_header,
+            signed_auth_created_at,
+        )
+        .await
+        {
+            crate::handlers::auth::BanOutcome::Clear => {}
+            crate::handlers::auth::BanOutcome::Banned => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(
+                        serde_json::json!({"error":"blocked: you are banned from this community"}),
+                    ),
+                ))
+            }
+            crate::handlers::auth::BanOutcome::DbError => {
+                return Err(super::internal_error("error checking restriction state"))
+            }
+        }
         match check_relay_membership(
             state,
             community,
@@ -251,7 +318,10 @@ pub mod relay_members {
             .set_agent_owner(tenant.community(), agent.as_bytes(), owner.as_bytes())
             .await
         {
-            Ok(true) => true,
+            Ok(true) => {
+                state.rebind_unowned_agent_clusterwide(tenant, agent.as_bytes());
+                true
+            }
             Ok(false) => state
                 .db
                 .is_agent_owner(tenant.community(), agent.as_bytes(), owner.as_bytes())
