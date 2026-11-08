@@ -64,3 +64,6 @@ pub fn resolve_ttl(event: &nostr::Event, ephemeral_ttl_override: Option<i32>) ->
         (ttl, _) => ttl,
     }
 }
+
+/// Recovery of interrupted channel metadata publication.
+pub mod channel_metadata_worker;

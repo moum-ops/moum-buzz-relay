@@ -923,6 +923,8 @@ impl Db {
 pub struct LockedChannelMetadata {
     /// Channel state captured only after the publication lock was acquired.
     pub channel: ChannelRecord,
+    /// Durable change revision observed before the channel snapshot.
+    pub revision: i64,
     pubkey: Vec<u8>,
     community_id: CommunityId,
     tx: sqlx::Transaction<'static, sqlx::Postgres>,
@@ -1029,6 +1031,19 @@ impl Db {
         pubkey: &[u8],
     ) -> Result<LockedChannelMetadata> {
         let mut tx = self.pool.begin().await?;
+        // Reuse the deletion fence's shared community lock before taking a
+        // coordinate lock. Quiescing/host changes cannot overtake this write.
+        let allowed: bool = sqlx::query_scalar("SELECT community_write_allowed($1)")
+            .bind(community_id.as_uuid())
+            .fetch_one(&mut *tx)
+            .await?;
+        let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM communities WHERE id=$1 AND archived_at IS NULL AND deleted_at IS NULL AND deletion_state='active')")
+            .bind(community_id.as_uuid()).fetch_one(&mut *tx).await?;
+        if !allowed || !active {
+            return Err(DbError::AccessDenied(
+                "community does not admit metadata publication".into(),
+            ));
+        }
         let lock = crate::replaceable::event_replacement_lock_key(
             community_id,
             39000,
@@ -1044,13 +1059,75 @@ impl Db {
         .await?;
         // This read must follow the lock: a snapshot captured before waiting
         // can overwrite a newer archive with a later event timestamp.
+        // Read intent BEFORE state. Reading it after state could acknowledge a
+        // newer mutation while publishing the older channel snapshot.
+        let revision: i64 = sqlx::query_scalar("SELECT revision FROM channel_metadata_publication WHERE community_id=$1 AND channel_id=$2")
+            .bind(community_id.as_uuid()).bind(channel_id).fetch_optional(&mut *tx).await?.unwrap_or(0);
         let channel = get_channel_on_connection(&mut tx, community_id, channel_id).await?;
         Ok(LockedChannelMetadata {
             channel,
+            revision,
             pubkey: pubkey.to_vec(),
             community_id,
             tx,
         })
+    }
+}
+
+/// A bounded recovery job with server-resolved tenant provenance.
+pub struct ChannelMetadataJob {
+    /// Owning community.
+    pub community_id: CommunityId,
+    /// Community host used to construct the worker tenant context.
+    pub host: String,
+    /// Channel to republish.
+    pub channel_id: Uuid,
+    /// Change revision used to fence retries.
+    pub revision: i64,
+}
+
+impl Db {
+    /// Fetch due jobs without trusting request-supplied tenant identity.
+    /// Multiple workers may see a job: the canonical publication lock serializes
+    /// storage, and revision-fenced acknowledgements make duplicate attempts safe.
+    pub async fn pending_channel_metadata(&self, limit: i64) -> Result<Vec<ChannelMetadataJob>> {
+        let rows = sqlx::query("SELECT q.community_id, q.channel_id, q.revision, c.host FROM channel_metadata_publication q JOIN channels ch ON ch.community_id=q.community_id AND ch.id=q.channel_id JOIN communities c ON c.id=q.community_id WHERE q.published_revision < q.revision AND q.next_attempt_at <= now() AND ch.deleted_at IS NULL AND c.deleted_at IS NULL AND c.archived_at IS NULL AND c.deletion_state='active' ORDER BY q.next_attempt_at, q.community_id, q.channel_id LIMIT $1")
+            .bind(limit.clamp(1, 100)).fetch_all(&self.pool).await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(ChannelMetadataJob {
+                    community_id: CommunityId::from_uuid(row.try_get("community_id")?),
+                    channel_id: row.try_get("channel_id")?,
+                    revision: row.try_get("revision")?,
+                    host: row.try_get("host")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Complete only the revision actually published to the bus. A newer
+    /// mutation must survive a stale worker's acknowledgement.
+    pub async fn complete_channel_metadata(
+        &self,
+        community: CommunityId,
+        channel: Uuid,
+        revision: i64,
+    ) -> Result<bool> {
+        let result = sqlx::query("UPDATE channel_metadata_publication SET published_revision=$3 WHERE community_id=$1 AND channel_id=$2 AND revision=$3 AND published_revision < $3")
+            .bind(community.as_uuid()).bind(channel).bind(revision).execute(&self.pool).await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Back off this failure without delaying a newer change.
+    pub async fn retry_channel_metadata(
+        &self,
+        community: CommunityId,
+        channel: Uuid,
+        revision: i64,
+    ) -> Result<()> {
+        sqlx::query("UPDATE channel_metadata_publication SET next_attempt_at=now()+interval '5 seconds' WHERE community_id=$1 AND channel_id=$2 AND revision=$3 AND published_revision < revision")
+            .bind(community.as_uuid()).bind(channel).bind(revision).execute(&self.pool).await?;
+        Ok(())
     }
 }
 
@@ -1090,6 +1167,201 @@ mod tests {
         let (stored, inserted) = snapshot.replace(&event).await.unwrap();
         assert!(inserted);
         stored
+    }
+
+    #[tokio::test]
+    #[ignore = "requires owned Postgres"]
+    async fn migration_schema_metadata_integrates_with_deletion_catalog_and_fence() {
+        let pool = metadata_test_pool().await;
+        crate::migration::run_migrations(&pool).await.unwrap();
+        let db = Db::from_pool(pool.clone());
+        db.validate_deletion_catalog()
+            .await
+            .expect("new tenant table belongs to purge and universal write fences");
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let keys = Keys::generate();
+        let pubkey = keys.public_key().to_bytes();
+        ensure_user(&pool, community, &pubkey).await.unwrap();
+        let channel = create_test_channel(
+            &pool,
+            *community.as_uuid(),
+            "metadata-fence",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &pubkey,
+            None,
+        )
+        .await
+        .unwrap();
+        let jobs = db.pending_channel_metadata(100).await.unwrap();
+        assert!(jobs.iter().any(|job| job.community_id == community));
+        sqlx::query("UPDATE communities SET archived_at=now() WHERE id=$1")
+            .bind(community.as_uuid())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(db
+            .lock_channel_metadata(community, channel.id, &pubkey)
+            .await
+            .is_err());
+        assert!(!db
+            .pending_channel_metadata(100)
+            .await
+            .unwrap()
+            .iter()
+            .any(|job| job.community_id == community));
+        let mut fixture = pool.begin().await.unwrap();
+        sqlx::query("SELECT set_config('buzz.deletion_executor_community',$1,true), set_config('buzz.deletion_fence_generation','0',true)")
+            .bind(community.to_string()).execute(&mut *fixture).await.unwrap();
+        sqlx::query(
+            "UPDATE communities SET archived_at=NULL, deletion_state='quiescing' WHERE id=$1",
+        )
+        .bind(community.as_uuid())
+        .execute(&mut *fixture)
+        .await
+        .unwrap();
+        fixture.commit().await.unwrap();
+        assert!(db
+            .lock_channel_metadata(community, channel.id, &pubkey)
+            .await
+            .is_err());
+        assert!(!db
+            .pending_channel_metadata(100)
+            .await
+            .unwrap()
+            .iter()
+            .any(|job| job.community_id == community));
+        // Even a direct queue writer (or stale worker) cannot bypass the same
+        // database fence used by all other community-scoped tables.
+        assert!(sqlx::query("UPDATE channel_metadata_publication SET published_revision=revision WHERE community_id=$1")
+            .bind(community.as_uuid()).execute(&pool).await.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires owned Postgres"]
+    async fn migration_schema_metadata_intent_survives_restart_rollback_and_stale_ack() {
+        let pool = metadata_test_pool().await;
+        crate::migration::run_migrations(&pool).await.unwrap();
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let keys = Keys::generate();
+        let pubkey = keys.public_key().to_bytes();
+        ensure_user(&pool, community, &pubkey).await.unwrap();
+        let channel = create_test_channel(
+            &pool,
+            *community.as_uuid(),
+            "metadata-intent",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &pubkey,
+            None,
+        )
+        .await
+        .unwrap();
+        let db = Db::from_pool(pool.clone());
+        let revision = |rows: Vec<ChannelMetadataJob>| {
+            rows.into_iter()
+                .find(|r| r.community_id == community && r.channel_id == channel.id)
+                .map(|r| r.revision)
+        };
+        assert_eq!(
+            revision(db.pending_channel_metadata(100).await.unwrap()),
+            Some(1)
+        );
+        let mut old = db
+            .lock_channel_metadata(community, channel.id, &pubkey)
+            .await
+            .unwrap();
+        assert_eq!(old.revision, 1);
+        // A committed channel write survives losing the request/publisher process.
+        db.archive_channel(community, channel.id).await.unwrap();
+        let old_event = store_metadata(&mut old, &keys).await;
+        old.release().await.unwrap();
+        assert!(!db
+            .complete_channel_metadata(community, channel.id, 1)
+            .await
+            .unwrap());
+        assert_eq!(
+            revision(db.pending_channel_metadata(100).await.unwrap()),
+            Some(2)
+        );
+        // A reconstructed Db sees the same job, not process-local intent.
+        let restarted = Db::from_pool(pool.clone());
+        let mut fresh = restarted
+            .lock_channel_metadata(community, channel.id, &pubkey)
+            .await
+            .unwrap();
+        assert_eq!(fresh.revision, 2);
+        assert!(fresh.channel.archived_at.is_some());
+        let fresh_event = store_metadata(&mut fresh, &keys).await;
+        fresh.release().await.unwrap();
+        assert!(fresh_event.event.created_at > old_event.event.created_at);
+        // Storage alone must NOT acknowledge publication; a crash before Redis
+        // success leaves work for another worker.
+        assert_eq!(
+            revision(restarted.pending_channel_metadata(100).await.unwrap()),
+            Some(2)
+        );
+        assert!(restarted
+            .complete_channel_metadata(community, channel.id, 2)
+            .await
+            .unwrap());
+        assert!(!restarted
+            .complete_channel_metadata(community, channel.id, 2)
+            .await
+            .unwrap());
+        assert_eq!(
+            revision(restarted.pending_channel_metadata(100).await.unwrap()),
+            None
+        );
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("UPDATE channels SET archived_at=NULL WHERE community_id=$1 AND id=$2")
+            .bind(community.as_uuid())
+            .bind(channel.id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(
+            revision(db.pending_channel_metadata(100).await.unwrap()),
+            None
+        );
+        db.unarchive_channel(community, channel.id).await.unwrap();
+        assert_eq!(
+            revision(db.pending_channel_metadata(100).await.unwrap()),
+            Some(3)
+        );
+        db.retry_channel_metadata(community, channel.id, 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            revision(db.pending_channel_metadata(100).await.unwrap()),
+            None
+        );
+        // A new change overrides a failed attempt's backoff.
+        db.archive_channel(community, channel.id).await.unwrap();
+        assert_eq!(
+            revision(db.pending_channel_metadata(100).await.unwrap()),
+            Some(4)
+        );
+        db.retry_channel_metadata(community, channel.id, 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            revision(db.pending_channel_metadata(100).await.unwrap()),
+            Some(4)
+        );
+        let foreign = CommunityId::from_uuid(make_test_community(&pool).await);
+        assert!(!db
+            .complete_channel_metadata(foreign, channel.id, 4)
+            .await
+            .unwrap());
+        db.soft_delete_channel(community, channel.id).await.unwrap();
+        assert_eq!(
+            revision(db.pending_channel_metadata(100).await.unwrap()),
+            None
+        );
     }
 
     #[tokio::test]

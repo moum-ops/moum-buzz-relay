@@ -337,6 +337,53 @@ pub async fn fan_out_pubsub_event(state: &Arc<AppState>, channel_event: buzz_pub
     }
 }
 
+/// Recovery dispatch completes local access-filtered fan-out and Redis PUBLISH
+/// before the durable job may be acknowledged. This is at-least-once bus
+/// hand-off, not a receipt from every WebSocket client or disconnected pod.
+pub(crate) async fn dispatch_recovered_channel_metadata(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    stored: &StoredEvent,
+) -> anyhow::Result<()> {
+    let channel = stored
+        .channel_id
+        .ok_or_else(|| anyhow::anyhow!("metadata recovery requires channel scope"))?;
+    let event_id = stored.event.id;
+    enqueue_event_created_audit(
+        tenant,
+        state,
+        stored,
+        39000,
+        &stored.event.pubkey.to_hex(),
+        &event_id.to_hex(),
+    )
+    .await;
+    // Reuse the cross-pod access filter for direct local delivery. Duplicates
+    // are possible during a concurrent Redis echo and are ordinary same-ID
+    // retries, not new actions or membership mutations.
+    fan_out_pubsub_event(
+        state,
+        buzz_pubsub::ChannelEvent {
+            community_id: tenant.community(),
+            topic: EventTopic::Channel(channel),
+            event: stored.event.clone(),
+        },
+    )
+    .await;
+    state.mark_local_event(tenant.community(), &event_id);
+    if let Err(error) = state
+        .pubsub
+        .publish_event(tenant, EventTopic::Channel(channel), &stored.event)
+        .await
+    {
+        state
+            .local_event_ids
+            .invalidate(&(tenant.community(), event_id.to_bytes()));
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 /// Schedule post-commit delivery/side effects for a stored event.
 ///
 /// This intentionally returns after only the bounded audit enqueue has completed:

@@ -795,6 +795,10 @@ async fn main() -> anyhow::Result<()> {
         info!("NIP-PL push disabled by BUZZ_PUSH_ENABLED");
     }
 
+    tokio::spawn(buzz_relay::handlers::channel_metadata_worker::run(
+        Arc::clone(&state),
+    ));
+
     // Admin outbox delivery worker — drives `relay_admin_outbox` rows.
     // Uses DB-level leases (held_by / lease_expires_at) so multiple pods can
     // run the worker concurrently without double-delivery.

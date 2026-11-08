@@ -690,7 +690,12 @@ mod tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 42);
+        assert_eq!(migrations.len(), 43);
+        assert_eq!(migrations[42].version, 43);
+        assert!(migrations[42]
+            .sql
+            .as_str()
+            .contains("CREATE TABLE channel_metadata_publication"));
         assert_eq!(migrations[41].version, 42);
         assert!(migrations[41]
             .sql

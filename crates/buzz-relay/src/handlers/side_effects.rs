@@ -1116,6 +1116,91 @@ async fn dispatch_group_members_event(
     }
 }
 
+/// Build and commit only the canonical metadata snapshot for durable recovery.
+/// The returned revision predates the captured state; acknowledgement follows
+/// successful bus publication, never merely scheduling a detached dispatch.
+pub(crate) async fn store_channel_metadata(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+) -> anyhow::Result<(StoredEvent, i64)> {
+    let members = state.db.get_members(tenant.community(), channel_id).await?;
+    let group_id = channel_id.to_string();
+    let relay_pubkey = state.relay_keypair.public_key().to_bytes();
+    let mut snapshot = state
+        .db
+        .lock_channel_metadata(tenant.community(), channel_id, &relay_pubkey)
+        .await?;
+    let channel = &snapshot.channel;
+    let mut tags: Vec<Tag> = vec![Tag::parse(["d", &group_id])?];
+    tags.push(Tag::parse(["name", &channel.name])?);
+    if let Some(ref desc) = channel.description {
+        if !desc.is_empty() {
+            tags.push(Tag::parse(["about", desc])?);
+        }
+    }
+    if channel.visibility == "private" {
+        tags.push(Tag::parse(["private"])?);
+    } else {
+        // Explicit "public" tag complements NIP-29's absence-of-"private" convention,
+        // making channel visibility self-describing for clients.
+        tags.push(Tag::parse(["public"])?);
+    }
+    // NIP-29 hidden tag: hint to clients not to show DMs in public group lists.
+    // Not a security boundary — access control is handled by channel-scoped storage.
+    if channel.channel_type == "dm" {
+        tags.push(Tag::parse(["hidden"])?);
+        // Include participant pubkeys in kind:39000 for DMs so clients can
+        // resolve display names without a separate kind:39002 fetch.
+        for m in &members {
+            let pubkey_hex = hex::encode(&m.pubkey);
+            tags.push(Tag::parse(["p", &pubkey_hex])?);
+        }
+    }
+    // Buzz channels always require explicit membership
+    tags.push(Tag::parse(["closed"])?);
+    // Channel type tag so clients can distinguish stream/forum/dm without inference
+    tags.push(Tag::parse(["t", &channel.channel_type])?);
+    // Optional topic / purpose for richer client UX
+    if let Some(ref topic) = channel.topic {
+        if !topic.is_empty() {
+            tags.push(Tag::parse(["topic", topic])?);
+        }
+    }
+    if let Some(ref purpose) = channel.purpose {
+        if !purpose.is_empty() {
+            tags.push(Tag::parse(["purpose", purpose])?);
+        }
+    }
+    // Archived state — clients use this to hide channels from the sidebar.
+    if channel.archived_at.is_some() {
+        tags.push(Tag::parse(["archived", "true"])?);
+    }
+    // Ephemeral channel TTL — clients use this to show countdown timers.
+    if let Some(ttl) = channel.ttl_seconds {
+        tags.push(Tag::parse(["ttl", &ttl.to_string()])?);
+    }
+    if let Some(ref deadline) = channel.ttl_deadline {
+        tags.push(Tag::parse(["ttl_deadline", &deadline.to_rfc3339()])?);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let timestamp = snapshot.next_timestamp(now).await?;
+    let event = EventBuilder::new(Kind::Custom(KIND_NIP29_GROUP_METADATA as u16), "")
+        .tags(tags)
+        .custom_created_at(nostr::Timestamp::from(timestamp))
+        .sign_with_keys(&state.relay_keypair)?;
+    let (stored, inserted) = snapshot.replace(&event).await?;
+    anyhow::ensure!(
+        inserted,
+        "locked channel metadata replacement was not inserted"
+    );
+    let revision = snapshot.revision;
+    snapshot.release().await?;
+    Ok((stored, revision))
+}
+
 /// Emit NIP-29 group discovery events (39000, 39001, 39002) signed by the relay keypair.
 /// Called after group creation, metadata changes, or membership changes.
 /// Events are stored channel-scoped (`channel_id = Some(...)`) so that existing
@@ -1134,88 +1219,16 @@ pub async fn emit_group_discovery_events(
     let relay_pubkey_hex = hex::encode(state.relay_keypair.public_key().to_bytes());
     let group_id = channel_id.to_string();
 
-    {
-        let relay_pubkey = state.relay_keypair.public_key().to_bytes();
-        let mut snapshot = state
-            .db
-            .lock_channel_metadata(tenant.community(), channel_id, &relay_pubkey)
-            .await?;
-        let channel = &snapshot.channel;
-        let mut tags: Vec<Tag> = vec![Tag::parse(["d", &group_id])?];
-        tags.push(Tag::parse(["name", &channel.name])?);
-        if let Some(ref desc) = channel.description {
-            if !desc.is_empty() {
-                tags.push(Tag::parse(["about", desc])?);
-            }
-        }
-        if channel.visibility == "private" {
-            tags.push(Tag::parse(["private"])?);
-        } else {
-            // Explicit "public" tag complements NIP-29's absence-of-"private" convention,
-            // making channel visibility self-describing for clients.
-            tags.push(Tag::parse(["public"])?);
-        }
-        // NIP-29 hidden tag: hint to clients not to show DMs in public group lists.
-        // Not a security boundary — access control is handled by channel-scoped storage.
-        if channel.channel_type == "dm" {
-            tags.push(Tag::parse(["hidden"])?);
-            // Include participant pubkeys in kind:39000 for DMs so clients can
-            // resolve display names without a separate kind:39002 fetch.
-            for m in &members {
-                let pubkey_hex = hex::encode(&m.pubkey);
-                tags.push(Tag::parse(["p", &pubkey_hex])?);
-            }
-        }
-        // Buzz channels always require explicit membership
-        tags.push(Tag::parse(["closed"])?);
-        // Channel type tag so clients can distinguish stream/forum/dm without inference
-        tags.push(Tag::parse(["t", &channel.channel_type])?);
-        // Optional topic / purpose for richer client UX
-        if let Some(ref topic) = channel.topic {
-            if !topic.is_empty() {
-                tags.push(Tag::parse(["topic", topic])?);
-            }
-        }
-        if let Some(ref purpose) = channel.purpose {
-            if !purpose.is_empty() {
-                tags.push(Tag::parse(["purpose", purpose])?);
-            }
-        }
-        // Archived state — clients use this to hide channels from the sidebar.
-        if channel.archived_at.is_some() {
-            tags.push(Tag::parse(["archived", "true"])?);
-        }
-        // Ephemeral channel TTL — clients use this to show countdown timers.
-        if let Some(ttl) = channel.ttl_seconds {
-            tags.push(Tag::parse(["ttl", &ttl.to_string()])?);
-        }
-        if let Some(ref deadline) = channel.ttl_deadline {
-            tags.push(Tag::parse(["ttl_deadline", &deadline.to_rfc3339()])?);
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs();
-        let timestamp = snapshot.next_timestamp(now).await?;
-        let event = EventBuilder::new(Kind::Custom(KIND_NIP29_GROUP_METADATA as u16), "")
-            .tags(tags)
-            .custom_created_at(nostr::Timestamp::from(timestamp))
-            .sign_with_keys(&state.relay_keypair)?;
-        let (stored, inserted) = snapshot.replace(&event).await?;
-        anyhow::ensure!(
-            inserted,
-            "locked channel metadata replacement was not inserted"
-        );
-        snapshot.release().await?;
-        dispatch_persistent_event(
-            tenant,
-            state,
-            &stored,
-            KIND_NIP29_GROUP_METADATA,
-            &relay_pubkey_hex,
-            None,
-        )
-        .await;
-    }
+    let (stored_metadata, _) = store_channel_metadata(tenant, state, channel_id).await?;
+    dispatch_persistent_event(
+        tenant,
+        state,
+        &stored_metadata,
+        KIND_NIP29_GROUP_METADATA,
+        &relay_pubkey_hex,
+        None,
+    )
+    .await;
 
     {
         let mut tags: Vec<Tag> = vec![Tag::parse(["d", &group_id])?];
