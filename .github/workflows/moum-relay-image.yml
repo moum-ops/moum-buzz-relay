@@ -1,6 +1,7 @@
 name: moum relay image
 
-# Builds the relay image of a release tag, pushes it to ghcr.io/<this repository>, attests it,
+# Builds the relay image of a release tag for linux/arm64 and linux/amd64, each on a native
+# runner, joins the two into one index, pushes it to ghcr.io/<this repository>, attests it,
 # proves it can be pulled without credentials, and publishes a GitHub Release.
 # Run it on the tag:  gh workflow run moum-relay-image.yml --ref eed74bde-door.<n>
 # moum/README.md holds the version rule and what to do with the release.
@@ -26,8 +27,20 @@ concurrency:
 jobs:
   build:
     if: github.ref_type == 'tag'
-    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            machine: aarch64
+          - arch: amd64
+            runner: ubuntu-24.04
+            machine: x86_64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
+    env:
+      ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -40,9 +53,11 @@ jobs:
           REPRO_DOOR: ${{ inputs.reproduce_door }}
           REPRO_SHA: ${{ inputs.reproduce_relay_sha256 }}
           GH_TOKEN: ${{ github.token }}
+          MACHINE: ${{ matrix.machine }}
         run: |
           set -euo pipefail
-          test "$(uname -m)" = aarch64
+          # Each architecture is built where it runs. Nothing is cross-compiled or emulated.
+          test "$(uname -m)" = "$MACHINE"
           # A release is cut from main. A tag on a commit main does not contain is refused.
           relation=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .status)
           if [[ "$relation" != identical && "$relation" != ahead ]]; then
@@ -68,7 +83,7 @@ jobs:
           fi
           {
             echo "door=$door"
-            echo "name=moum-buzz-relay-$TAG-linux-arm64"
+            echo "name=moum-buzz-relay-$TAG-linux-$ARCH"
             echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } >> "$GITHUB_OUTPUT"
 
@@ -97,21 +112,20 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/release"
           mkdir "$out"
-          args=(--builder "$BUILDER" --platform linux/arm64 --file moum/Dockerfile
+          args=(--builder "$BUILDER" --platform "linux/$ARCH" --file moum/Dockerfile
                 --build-arg "MOUM_DOOR=$DOOR" --build-arg "MOUM_SOURCE_REVISION=$GITHUB_SHA"
                 --build-arg "BUILD_CREATED=$CREATED")
-          # One index: the arm64 image and BuildKit's SPDX and SLSA statements about it.
+          # One index: this architecture's image and BuildKit's SPDX and SLSA statements about it.
           # The tag names the statements' subject. Without one they have none and the check refuses them.
           docker buildx build "${args[@]}" --provenance=mode=min,version=v1 --sbom=true \
             --tag "moum-buzz-relay:$TAG" --output "type=oci,dest=$out/$NAME.oci.tar" .
-          python3 moum/release-check.py "$out/$NAME.oci.tar" "$TAG" "$GITHUB_SHA" > "$out/release.json"
-          jq -r .index "$out/release.json" > "$out/index.digest"
+          python3 moum/release-check.py "$out/$NAME.oci.tar" "$TAG" "$GITHUB_SHA" "$ARCH" > "$out/check.json"
           # The same layers in docker form, to run them. Nothing is compiled again.
           docker buildx build "${args[@]}" --provenance=false --sbom=false --tag moum-buzz-relay:smoke \
             --output "type=docker,dest=$RUNNER_TEMP/smoke.tar" .
           docker load --input "$RUNNER_TEMP/smoke.tar"
           rm -f "$RUNNER_TEMP/smoke.tar"
-          diff <(jq -r '.diffIds[]' "$out/release.json") \
+          diff <(jq -r --arg arch "$ARCH" '.platforms[$arch].diffIds[]' "$out/check.json") \
                <(docker image inspect --format '{{range .RootFS.Layers}}{{println .}}{{end}}' moum-buzz-relay:smoke | sed '/^$/d')
 
       - name: Run the built binaries
@@ -124,17 +138,19 @@ jobs:
           cat "$RUNNER_TEMP/ldd.txt"
           grep -q 'libc\.so' "$RUNNER_TEMP/ldd.txt"
           if grep -q 'not found' "$RUNNER_TEMP/ldd.txt"; then exit 1; fi
-          run --entrypoint /bin/sh moum-buzz-relay:smoke -c 'cd /usr/local/bin && sha256sum buzz-relay buzz-admin' > "$out/binaries.sha256"
+          run --entrypoint /bin/sh moum-buzz-relay:smoke -c 'cd /usr/local/bin && sha256sum buzz-relay buzz-admin' \
+            | sed "s|  |  linux-$ARCH/|" > "$out/binaries.sha256"
           run --entrypoint /bin/cat moum-buzz-relay:smoke /usr/share/licenses/moum-buzz-relay/LICENSE | cmp - LICENSE
           run --entrypoint /bin/cat moum-buzz-relay:smoke /usr/share/licenses/moum-buzz-relay/CHANGES.md | cmp - moum/CHANGES.md
           # For the record: other licence and notice files the unchanged upstream layers carry.
           container=$(docker create moum-buzz-relay:smoke)
           docker export "$container" | tar -tf - | grep -i -E '(^|/)(licen[sc]e|notice|copying)[^/]*$' \
-            | grep -v -E '^usr/share/(doc|common-licenses)/' > "$out/notice-paths.txt" || true
+            | grep -v -E '^usr/share/(doc|common-licenses)/' | sed "s|^|linux-$ARCH: |" > "$out/notice-paths.txt" || true
           docker rm "$container" > /dev/null
 
+      # The earlier recorded binaries are arm64 builds, so only the arm64 build can be compared.
       - name: Compare with an earlier recorded relay binary
-        if: inputs.reproduce_door != ''
+        if: inputs.reproduce_door != '' && matrix.arch == 'arm64'
         env:
           BUILDER: ${{ steps.builder.outputs.name }}
           CREATED: ${{ steps.release.outputs.created }}
@@ -157,20 +173,65 @@ jobs:
           } | tee "$out/reproduction.txt"
           [[ "$verdict" == SAME ]] || echo "::warning::the rebuilt door.$REPRO_DOOR relay binary differs from the recorded one"
 
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: build-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  # One index over the two builds. Nothing is rebuilt here: each image keeps the manifest
+  # its own runner built, ran and checked, and the check below is the one a release must pass.
+  assemble:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: build-*
+          path: ${{ runner.temp }}/builds
+
+      - name: Join the builds into the release archive
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          builds="$RUNNER_TEMP/builds"
+          out="$RUNNER_TEMP/release"
+          mkdir "$out"
+          python3 moum/release-index.py "$out/moum-buzz-relay-$TAG.oci.tar" "$TAG" \
+            "$builds"/build-arm64/*.oci.tar "$builds"/build-amd64/*.oci.tar
+          python3 moum/release-check.py "$out/moum-buzz-relay-$TAG.oci.tar" "$TAG" "$GITHUB_SHA" arm64,amd64 > "$out/release.json"
+          jq -r .index "$out/release.json" > "$out/index.digest"
+          for arch in arm64 amd64; do
+            # The image in the release is the one that architecture's runner ran.
+            test "$(jq -r --arg arch "$arch" '.platforms[$arch].manifest' "$out/release.json")" = \
+                 "$(jq -r --arg arch "$arch" '.platforms[$arch].manifest' "$builds/build-$arch/check.json")"
+            cat "$builds/build-$arch/binaries.sha256" >> "$out/binaries.sha256"
+            cat "$builds/build-$arch/notice-paths.txt" >> "$out/notice-paths.txt"
+          done
+          [[ ! -f "$builds/build-arm64/reproduction.txt" ]] || cp "$builds/build-arm64/reproduction.txt" "$out/"
+
       - name: Describe the release
         env:
-          NAME: ${{ steps.release.outputs.name }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/release"
           {
-            echo "Relay image \`$TAG\`, linux/arm64."
+            echo "Relay image \`$TAG\`, linux/arm64 and linux/amd64."
             echo
             echo "- Source: this repository at \`$GITHUB_SHA\`"
             echo "- Upstream base: block/buzz \`$(jq -r .upstreamRevision release.json)\`"
             echo "- Index digest: \`$(jq -r .index release.json)\`"
-            echo "- Image manifest digest: \`$(jq -r .manifest release.json)\`"
+            echo "- linux/arm64 image manifest digest: \`$(jq -r .platforms.arm64.manifest release.json)\`"
+            echo "- linux/amd64 image manifest digest: \`$(jq -r .platforms.amd64.manifest release.json)\`"
             echo
             echo "Pull it by digest. No credentials are needed:"
             echo
@@ -180,8 +241,8 @@ jobs:
             echo
             echo "    gh attestation verify oci://ghcr.io/$GITHUB_REPOSITORY@$(jq -r .index release.json) --repo $GITHUB_REPOSITORY"
             echo
-            echo "\`$NAME.oci.tar\` is the same image as an OCI archive, with BuildKit's SPDX and SLSA statements,"
-            echo "for delivery where the registry cannot be reached. Check it against \`SHA256SUMS\`."
+            echo "\`moum-buzz-relay-$TAG.oci.tar\` is the same index as an OCI archive, with BuildKit's SPDX and SLSA"
+            echo "statements for each image, for delivery where the registry cannot be reached. Check it against \`SHA256SUMS\`."
             echo "Rollback hazards: \`moum/README.md\`."
             if [[ -f reproduction.txt ]]; then
               echo
@@ -202,7 +263,7 @@ jobs:
           compression-level: 0
 
   publish:
-    needs: build
+    needs: assemble
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -281,11 +342,13 @@ jobs:
           echo '{}' > "$REGISTRY_AUTH_FILE"
           skopeo inspect --raw "docker://$REF" > "$RUNNER_TEMP/index.json"
           test "sha256:$(sha256sum "$RUNNER_TEMP/index.json" | cut -d' ' -f1)" = "$INDEX"
-          skopeo copy --override-os linux --override-arch arm64 "docker://$REF" "oci:$RUNNER_TEMP/pulled:anonymous"
+          for arch in arm64 amd64; do
+            skopeo copy --override-os linux --override-arch "$arch" "docker://$REF" "oci:$RUNNER_TEMP/pulled-$arch:anonymous"
+          done
           echo "pulled $REF without credentials" >> "$GITHUB_STEP_SUMMARY"
 
   release:
-    needs: [build, publish, verify-public]
+    needs: [assemble, publish, verify-public]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

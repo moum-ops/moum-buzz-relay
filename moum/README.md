@@ -14,12 +14,13 @@ The image is public. Refer to it by digest; no credentials or pull secret are ne
 
     ghcr.io/moum-ops/moum-buzz-relay:eed74bde-door.<n>@sha256:<index digest>
 
-The digest of each version is in its GitHub Release (`index.digest`). The image is
-linux/arm64 only. To check where an image was built:
+The digest of each version is in its GitHub Release (`index.digest`). It names one index
+that holds a linux/arm64 and a linux/amd64 image, so the same reference works on both
+(`door.13` is linux/arm64 only). To check where an image was built:
 
     gh attestation verify oci://ghcr.io/moum-ops/moum-buzz-relay@sha256:<index digest> --repo moum-ops/moum-buzz-relay
 
-The index also carries BuildKit's SPDX package list and SLSA provenance for the image.
+The index also carries BuildKit's SPDX package list and SLSA provenance for each image.
 
 ## What is here
 
@@ -47,10 +48,13 @@ A version is `<upstream short sha>-door.<n>`, for example `eed74bde-door.13`.
 - The relay reports build id `moum-door.<n>` and the image labels carry the version,
   `<upstream sha>+moum-door.<n>` as the revision, and this repository's commit as
   `moum.source.revision`.
-- `eed74bde-door.13` is the first published release. Its relay source is the source of
-  `door.11`, the last image built from patch files. The image differs in its build id,
-  its labels and the licence files. `door.12` was a trial build of this repository that
-  was never published.
+- `eed74bde-door.13` is the first published version, for linux/arm64 only. Its relay
+  source is the source of `door.11`, the last image built from patch files. The image
+  differs in its build id, its labels and the licence files. `door.12` was a trial build
+  of this repository that was never published.
+- `eed74bde-door.14` is the same relay source for linux/arm64 and linux/amd64. Only the
+  release tooling changed. The image upstream publishes runs on both, and so must the one
+  that replaces it.
 
 ## Rollback hazards
 
@@ -77,15 +81,18 @@ only by an owner-signed tag stay locked out until the roll forward. Members adde
 2. Tag the commit `eed74bde-door.<n>` and push the tag.
 3. Run the workflow on the tag:
    `gh workflow run moum-relay-image.yml --ref eed74bde-door.<n>`
-4. The run refuses a tag whose commit is not on `main`. It builds the linux/arm64 image
-   on a native runner, checks the archive with `moum/release-check.py`, and runs the
-   binaries. It then pushes that same archive, byte for byte, to
+4. The run refuses a tag whose commit is not on `main`. It builds the image for
+   linux/arm64 and for linux/amd64, each on a native runner, checks each archive with
+   `moum/release-check.py`, and runs the binaries. `moum/release-index.py` then joins the
+   two archives under one index without rebuilding anything, and the check runs again on
+   the result. The run then pushes that archive, byte for byte, to
    `ghcr.io/moum-ops/moum-buzz-relay:<version>`, signs a provenance attestation for the
-   pushed digest, and pulls the image back in a job that has no credentials. Only then
+   pushed digest, and pulls both images back in a job that has no credentials. Only then
    does it publish a GitHub Release named after the tag. The release holds:
-   - `moum-buzz-relay-<version>-linux-arm64.oci.tar`: the image as an OCI archive, with
-     BuildKit's SPDX and SLSA statements, for delivery where the registry cannot be reached;
-   - `index.digest`: the digest that identifies this image in the registry;
+   - `moum-buzz-relay-<version>.oci.tar`: the index as an OCI archive, with both images
+     and BuildKit's SPDX and SLSA statements, for delivery where the registry cannot be
+     reached;
+   - `index.digest`: the digest that identifies this version in the registry;
    - `release.json`, `binaries.sha256`, `SHA256SUMS`.
 5. A consumer changes its image reference to the new version and digest. Nothing here
    deploys.
@@ -110,7 +117,8 @@ The workflow takes two optional inputs, `reproduce_door` and `reproduce_relay_sh
 With them it also builds the relay binary under that earlier door number and writes
 `reproduction.txt`, which says whether the rebuilt binary has the recorded sha256. The
 build id is compiled into the binary, so only a build with the same door number can be
-compared. A difference is reported and does not stop the release.
+compared. The recorded binaries are arm64 builds, so only the arm64 build is compared.
+A difference is reported and does not stop the release.
 
 ## Taking a newer upstream
 
