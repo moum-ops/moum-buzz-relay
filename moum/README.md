@@ -4,9 +4,22 @@ A patched fork of [block/buzz](https://github.com/block/buzz), kept by moum-ops 
 the relay image its clusters run. It is not affiliated with or endorsed by Block, Inc.
 Upstream is licensed under the Apache License 2.0 (`LICENSE`), and so is this fork.
 
-Before this repository existed, the patches were files in the moum-charts image recipe
-and the image was built by fetching upstream and applying them. Here the patches are
-commits, and the image is built from the tree.
+Before this repository existed, the patches were patch files beside an image recipe, and
+the image was built by fetching upstream and applying them. Here the patches are commits,
+and the image is built from the tree.
+
+## Using the image
+
+The image is public. Refer to it by digest; no credentials or pull secret are needed:
+
+    ghcr.io/moum-ops/moum-buzz-relay:eed74bde-door.<n>@sha256:<index digest>
+
+The digest of each version is in its GitHub Release (`index.digest`). The image is
+linux/arm64 only. To check where an image was built:
+
+    gh attestation verify oci://ghcr.io/moum-ops/moum-buzz-relay@sha256:<index digest> --repo moum-ops/moum-buzz-relay
+
+The index also carries BuildKit's SPDX package list and SLSA provenance for the image.
 
 ## What is here
 
@@ -25,7 +38,7 @@ The image workflow refuses to run while any workflow file other than `moum-*.yml
 
 ## Versions
 
-A version is `<upstream short sha>-door.<n>`, for example `eed74bde-door.12`.
+A version is `<upstream short sha>-door.<n>`, for example `eed74bde-door.13`.
 
 - Raise `<n>` for any change to the relay source or to `moum/Dockerfile`. Once a
   version has a GitHub Release, its tag never moves and it is never built again under
@@ -34,9 +47,10 @@ A version is `<upstream short sha>-door.<n>`, for example `eed74bde-door.12`.
 - The relay reports build id `moum-door.<n>` and the image labels carry the version,
   `<upstream sha>+moum-door.<n>` as the revision, and this repository's commit as
   `moum.source.revision`.
-- `eed74bde-door.12` is the first release from this repository. Its relay source is the
-  source of `door.11`. The image differs in its build id, its labels and the licence
-  files.
+- `eed74bde-door.13` is the first published release. Its relay source is the source of
+  `door.11`, the last image built from patch files. The image differs in its build id,
+  its labels and the licence files. `door.12` was a trial build of this repository that
+  was never published.
 
 ## Rollback hazards
 
@@ -63,17 +77,32 @@ only by an owner-signed tag stay locked out until the roll forward. Members adde
 2. Tag the commit `eed74bde-door.<n>` and push the tag.
 3. Run the workflow on the tag:
    `gh workflow run moum-relay-image.yml --ref eed74bde-door.<n>`
-4. The run builds the linux/arm64 image on a native runner, checks it, runs the binaries,
-   and publishes a GitHub Release named after the tag. The release holds:
+4. The run refuses a tag whose commit is not on `main`. It builds the linux/arm64 image
+   on a native runner, checks the archive with `moum/release-check.py`, and runs the
+   binaries. It then pushes that same archive, byte for byte, to
+   `ghcr.io/moum-ops/moum-buzz-relay:<version>`, signs a provenance attestation for the
+   pushed digest, and pulls the image back in a job that has no credentials. Only then
+   does it publish a GitHub Release named after the tag. The release holds:
    - `moum-buzz-relay-<version>-linux-arm64.oci.tar`: the image as an OCI archive, with
-     BuildKit's SPDX and SLSA statements;
-   - `index.digest`: the digest that identifies this image in a registry;
+     BuildKit's SPDX and SLSA statements, for delivery where the registry cannot be reached;
+   - `index.digest`: the digest that identifies this image in the registry;
    - `release.json`, `binaries.sha256`, `SHA256SUMS`.
-5. Delivery to an environment is not done here. The moum-ops publisher takes the archive
-   and the index digest and copies the image into the environment's registry.
+5. A consumer changes its image reference to the new version and digest. Nothing here
+   deploys.
 
-`moum/release-check.py` applies the publisher's rules for the archive, so a release that
-passes here has the form the publisher accepts.
+A version that is already in the registry is never replaced: the push step stops if the
+tag exists with another digest.
+
+### What is pinned
+
+- The toolchain image, the upstream runtime image, BuildKit and the Dockerfile frontend
+  are named by digest. Workflow actions are named by commit.
+- No Debian package is installed at build time. The build stage proves the toolchain
+  image already holds what it needs and uses it as it is.
+- Rust dependencies are those of the committed `Cargo.lock` (`cargo build --locked`).
+- The last stage is the image upstream published for the base commit, with the two
+  rebuilt binaries and the licence files laid over it. If upstream removes that image,
+  the release can no longer be rebuilt as it is.
 
 ### Comparing with an earlier binary
 
@@ -103,3 +132,8 @@ Apache License 2.0, as upstream. `LICENSE` is upstream's file, unchanged. Upstre
 top-level `NOTICE` file at the base commit. `moum/CHANGES.md` is the statement of changes
 that section 4(b) of the licence asks for. "Buzz" and "Block" are used only to say where
 the code comes from.
+
+The patches add no dependency (`Cargo.lock` is upstream's), so the third-party code in
+the two rebuilt binaries is what upstream's own image ships. This repository adds no
+third-party notice file of its own; the SPDX statement attached to each image lists the
+packages found in it.

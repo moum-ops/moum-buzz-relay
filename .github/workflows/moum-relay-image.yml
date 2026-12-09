@@ -1,6 +1,7 @@
 name: moum relay image
 
-# Builds the relay image of a release tag and publishes it as a GitHub Release.
+# Builds the relay image of a release tag, pushes it to ghcr.io/<this repository>, attests it,
+# proves it can be pulled without credentials, and publishes a GitHub Release.
 # Run it on the tag:  gh workflow run moum-relay-image.yml --ref eed74bde-door.<n>
 # moum/README.md holds the version rule and what to do with the release.
 on:
@@ -38,9 +39,16 @@ jobs:
           TAG: ${{ github.ref_name }}
           REPRO_DOOR: ${{ inputs.reproduce_door }}
           REPRO_SHA: ${{ inputs.reproduce_relay_sha256 }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test "$(uname -m)" = aarch64
+          # A release is cut from main. A tag on a commit main does not contain is refused.
+          relation=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .status)
+          if [[ "$relation" != identical && "$relation" != ahead ]]; then
+            echo "::error::the tagged commit $GITHUB_SHA is not on main (main is '$relation' relative to it)"
+            exit 1
+          fi
           short=$(sed -n 's/^ARG UPSTREAM_SHORT=//p' moum/Dockerfile | sort -u)
           if [[ ! "$TAG" =~ ^${short}-door\.([1-9][0-9]*)$ ]]; then
             echo "::error::run this workflow on a release tag ${short}-door.<n>, not '$TAG'"
@@ -92,9 +100,8 @@ jobs:
           args=(--builder "$BUILDER" --platform linux/arm64 --file moum/Dockerfile
                 --build-arg "MOUM_DOOR=$DOOR" --build-arg "MOUM_SOURCE_REVISION=$GITHUB_SHA"
                 --build-arg "BUILD_CREATED=$CREATED")
-          # The form the environment publisher takes: one index, the arm64 image,
-          # and BuildKit's SPDX and SLSA statements about it.
-          # The tag names the statements' subject. Without one they have none and the publisher refuses them.
+          # One index: the arm64 image and BuildKit's SPDX and SLSA statements about it.
+          # The tag names the statements' subject. Without one they have none and the check refuses them.
           docker buildx build "${args[@]}" --provenance=mode=min,version=v1 --sbom=true \
             --tag "moum-buzz-relay:$TAG" --output "type=oci,dest=$out/$NAME.oci.tar" .
           python3 moum/release-check.py "$out/$NAME.oci.tar" "$TAG" "$GITHUB_SHA" > "$out/release.json"
@@ -165,8 +172,16 @@ jobs:
             echo "- Index digest: \`$(jq -r .index release.json)\`"
             echo "- Image manifest digest: \`$(jq -r .manifest release.json)\`"
             echo
-            echo "\`$NAME.oci.tar\` is an OCI archive with the image and BuildKit's SPDX and SLSA statements."
-            echo "Check it against \`SHA256SUMS\`, then give the archive and the index digest to the environment publisher."
+            echo "Pull it by digest. No credentials are needed:"
+            echo
+            echo "    ghcr.io/$GITHUB_REPOSITORY:$TAG@$(jq -r .index release.json)"
+            echo
+            echo "Verify where it was built:"
+            echo
+            echo "    gh attestation verify oci://ghcr.io/$GITHUB_REPOSITORY@$(jq -r .index release.json) --repo $GITHUB_REPOSITORY"
+            echo
+            echo "\`$NAME.oci.tar\` is the same image as an OCI archive, with BuildKit's SPDX and SLSA statements,"
+            echo "for delivery where the registry cannot be reached. Check it against \`SHA256SUMS\`."
             echo "Rollback hazards: \`moum/README.md\`."
             if [[ -f reproduction.txt ]]; then
               echo
@@ -186,8 +201,91 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-  release:
+  publish:
     needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      id-token: write
+    outputs:
+      index: ${{ steps.push.outputs.index }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release
+          path: release
+
+      - name: Push the checked archive to the registry
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ghcr.io/${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd release
+          sha256sum --check SHA256SUMS
+          index=$(cat index.digest)
+          [[ "$index" =~ ^sha256:[0-9a-f]{64}$ ]]
+          command -v skopeo > /dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo; }
+          skopeo --version
+          docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          # A published version never changes: a tag that already exists must be this same image.
+          # The archive goes up byte for byte, so the registry holds the index that was checked.
+          if skopeo inspect --raw "docker://$IMAGE:$TAG" > "$RUNNER_TEMP/existing.json" 2> /dev/null; then
+            existing="sha256:$(sha256sum "$RUNNER_TEMP/existing.json" | cut -d' ' -f1)"
+            if [[ "$existing" != "$index" ]]; then
+              echo "::error::$IMAGE:$TAG already exists as $existing. A published version never changes"
+              exit 1
+            fi
+          else
+            archive=(./*.oci.tar)
+            skopeo copy --all --preserve-digests "oci-archive:${archive[0]}" "docker://$IMAGE:$TAG"
+          fi
+          skopeo inspect --raw "docker://$IMAGE@$index" > "$RUNNER_TEMP/pushed.json"
+          test "sha256:$(sha256sum "$RUNNER_TEMP/pushed.json" | cut -d' ' -f1)" = "$index"
+          echo "index=$index" >> "$GITHUB_OUTPUT"
+
+      - name: Attest the pushed image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.push.outputs.index }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Log out of the registry
+        if: always()
+        run: docker logout ghcr.io
+
+  # What a cluster with no pull secret sees. Nothing in this job logs in and its token can do
+  # nothing, so a package that is not public fails here, before the release is published.
+  verify-public:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - name: Pull the image without credentials
+        env:
+          REF: ghcr.io/${{ github.repository }}@${{ needs.publish.outputs.index }}
+          INDEX: ${{ needs.publish.outputs.index }}
+        run: |
+          set -euo pipefail
+          command -v skopeo > /dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends skopeo; }
+          export DOCKER_CONFIG="$RUNNER_TEMP/no-credentials" REGISTRY_AUTH_FILE="$RUNNER_TEMP/no-credentials/auth.json"
+          mkdir -p "$DOCKER_CONFIG"
+          echo '{}' > "$REGISTRY_AUTH_FILE"
+          skopeo inspect --raw "docker://$REF" > "$RUNNER_TEMP/index.json"
+          test "sha256:$(sha256sum "$RUNNER_TEMP/index.json" | cut -d' ' -f1)" = "$INDEX"
+          skopeo copy --override-os linux --override-arch arm64 "docker://$REF" "oci:$RUNNER_TEMP/pulled:anonymous"
+          echo "pulled $REF without credentials" >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    needs: [build, publish, verify-public]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

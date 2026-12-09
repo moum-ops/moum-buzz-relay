@@ -18,9 +18,11 @@ import tarfile
 INDEX = 'application/vnd.oci.image.index.v1+json'
 MANIFEST = 'application/vnd.oci.image.manifest.v1+json'
 CONFIG = 'application/vnd.oci.image.config.v1+json'
+EMPTY = 'application/vnd.oci.empty.v1+json'
 STATEMENT = 'application/vnd.in-toto+json'
 SPDX = 'https://spdx.dev/Document'
 SLSA = 'https://slsa.dev/provenance/v1'
+IN_TOTO = 'https://in-toto.io/Statement/v1'
 LICENCE_FILES = {'usr/share/licenses/moum-buzz-relay/LICENSE', 'usr/share/licenses/moum-buzz-relay/CHANGES.md'}
 
 
@@ -38,7 +40,10 @@ def check(archive, version, source):
             return raw
 
         def blob(descriptor, media_type):
-            return json.loads(raw_blob(descriptor, media_type))
+            document = json.loads(raw_blob(descriptor, media_type))
+            if media_type in (INDEX, MANIFEST) and (document.get('schemaVersion'), document.get('mediaType')) != (2, media_type):
+                raise ValueError(f'{descriptor["digest"]} is not an OCI {media_type}')
+            return document
 
         top, = json.loads(tar.extractfile(names['index.json']).read())['manifests']
         entries = blob(top, INDEX)['manifests']
@@ -57,12 +62,23 @@ def check(archive, version, source):
                     or annotations.get('vnd.docker.reference.type') != 'attestation-manifest'
                     or annotations.get('vnd.docker.reference.digest') != image['digest']):
                 raise ValueError('the index holds an entry that is neither the image nor a statement about it')
-            for layer in blob(entry, MANIFEST)['layers']:
+            attestation = blob(entry, MANIFEST)
+            if blob(attestation['config'], EMPTY) != {} or not attestation['layers']:
+                raise ValueError('an attestation manifest has a config or no statement')
+            for layer in attestation['layers']:
                 statement = blob(layer, STATEMENT)
                 subject, = statement['subject']
-                if subject['digest'].get('sha256') != image['digest'][7:]:
-                    raise ValueError('a statement is about another image')
-                predicates.add(statement['predicateType'])
+                if subject['digest'].get('sha256') != image['digest'][7:] or statement.get('_type') != IN_TOTO:
+                    raise ValueError('a statement is about another image or is not an in-toto v1 statement')
+                kind, payload = statement['predicateType'], statement['predicate']
+                if (layer.get('annotations', {}).get('in-toto.io/predicate-type') != kind
+                        or kind not in (SPDX, SLSA) or kind in predicates):
+                    raise ValueError(f'unexpected or repeated statement {kind}')
+                if kind == SPDX and not (payload.get('spdxVersion') and payload.get('packages')):
+                    raise ValueError('the SPDX document is incomplete')
+                if kind == SLSA and not (payload.get('buildDefinition') and payload.get('runDetails')):
+                    raise ValueError('the provenance is incomplete')
+                predicates.add(kind)
         if predicates != {SPDX, SLSA}:
             raise ValueError(f'expected one SPDX and one SLSA v1 statement, found {sorted(predicates)}')
 
@@ -107,5 +123,5 @@ if __name__ == '__main__':
         sys.exit(__doc__)
     try:
         print(json.dumps(check(*sys.argv[1:]), indent=2))
-    except (KeyError, ValueError, OSError, tarfile.TarError) as error:
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OSError, tarfile.TarError) as error:
         sys.exit(f'release-check: {error!r}')

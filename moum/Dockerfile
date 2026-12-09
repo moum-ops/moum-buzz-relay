@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 #
 # moum-buzz-relay image: block/buzz with the moum patch stack.
 # The relay and the migration-aware admin are rebuilt from THIS repository's tree.
@@ -6,7 +6,7 @@
 #
 # The build context is the repository root:
 #   docker buildx build --file moum/Dockerfile \
-#     --build-arg MOUM_DOOR=12 \
+#     --build-arg MOUM_DOOR=<n> \
 #     --build-arg MOUM_SOURCE_REVISION="$(git rev-parse HEAD)" \
 #     --build-arg BUILD_CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)" .
 # Releases come from .github/workflows/moum-relay-image.yml, run on a release tag.
@@ -16,6 +16,8 @@
 # upstream sync steps.
 #
 # The build needs GitHub egress (git dependencies in the Cargo.lock resolve) and crates.io.
+# It fetches nothing else: no Debian package is installed at build time (see the check below),
+# and every image it starts from, this file's frontend included, is named by digest.
 
 # Same toolchain as rust-toolchain.toml (1.95.0) and the same Debian release
 # (glibc 2.36) as the upstream runtime. Never build on a newer-glibc host and copy the binary in.
@@ -26,14 +28,16 @@ FROM rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f9
 ARG UPSTREAM_REVISION=eed74bde2f4797714335ac10c56c0b0244c1def4
 ARG UPSTREAM_SHORT=eed74bde
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        build-essential \
-        pkg-config \
-        libssl-dev \
-        ca-certificates \
-        git \
-    && rm -rf /var/lib/apt/lists/*
+# Nothing is installed here. The toolchain image above already holds the C toolchain,
+# pkg-config, the OpenSSL headers, git and the CA bundle, and it is pinned by digest, so
+# the build environment is exactly that image. An `apt-get install` would instead take
+# whatever the Debian archive serves on the day of the build. This step only proves the
+# tools are there, and fails the build if a later toolchain image drops one.
+RUN for tool in cc gcc g++ make pkg-config git; do \
+      command -v "$tool" > /dev/null || { echo "the toolchain image lacks $tool" >&2; exit 1; }; \
+    done \
+    && pkg-config --exists openssl \
+    && test -s /etc/ssl/certs/ca-certificates.crt
 
 WORKDIR /src
 # The patch stack is this repository's history: upstream-eed74bde..eed74bde-door.11-source,
