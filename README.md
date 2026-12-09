@@ -1,3 +1,8 @@
+> **This repository is a patched fork.** It is [block/buzz](https://github.com/block/buzz) at commit `eed74bde`
+> plus the changes listed in [`moum/CHANGES.md`](moum/CHANGES.md), kept by moum-ops to build its relay image.
+> It is not affiliated with or endorsed by Block, Inc. Fork notes: [`moum/README.md`](moum/README.md).
+> Everything below this notice is the upstream README, unchanged.
+
 <h1 align="center">Buzz 🐝</h1>
 
 <p align="center">
