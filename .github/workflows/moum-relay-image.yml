@@ -1,0 +1,212 @@
+name: moum relay image
+
+# Builds the relay image of a release tag and publishes it as a GitHub Release.
+# Run it on the tag:  gh workflow run moum-relay-image.yml --ref eed74bde-door.<n>
+# moum/README.md holds the version rule and what to do with the release.
+on:
+  workflow_dispatch:
+    inputs:
+      reproduce_door:
+        description: Optional. Also rebuild the relay binary as this earlier door number and compare it
+        required: false
+        default: ''
+      reproduce_relay_sha256:
+        description: Optional. The sha256 recorded for that door's /usr/local/bin/buzz-relay
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: moum-relay-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Read the release from the tag
+        id: release
+        env:
+          TAG: ${{ github.ref_name }}
+          REPRO_DOOR: ${{ inputs.reproduce_door }}
+          REPRO_SHA: ${{ inputs.reproduce_relay_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          short=$(sed -n 's/^ARG UPSTREAM_SHORT=//p' moum/Dockerfile | sort -u)
+          if [[ ! "$TAG" =~ ^${short}-door\.([1-9][0-9]*)$ ]]; then
+            echo "::error::run this workflow on a release tag ${short}-door.<n>, not '$TAG'"
+            exit 1
+          fi
+          door=${BASH_REMATCH[1]}
+          if [[ -n "$REPRO_DOOR$REPRO_SHA" && ! ( "$REPRO_DOOR" =~ ^[1-9][0-9]*$ && "$REPRO_SHA" =~ ^[0-9a-f]{64}$ ) ]]; then
+            echo "::error::reproduce_door needs a door number and reproduce_relay_sha256 a sha256"
+            exit 1
+          fi
+          # Only this fork's workflows may exist. An upstream workflow that came back
+          # through a merge would run on every push.
+          others=$(find .github/workflows -type f ! -name 'moum-*.yml')
+          if [[ -n "$others" ]]; then
+            echo "::error::workflow files that are not this fork's: $others"
+            exit 1
+          fi
+          {
+            echo "door=$door"
+            echo "name=moum-buzz-relay-$TAG-linux-arm64"
+            echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h / | tail -1
+
+      - name: Set up the native OCI exporter
+        id: builder
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        with:
+          version: v0.31.1
+          driver: docker-container
+          driver-opts: |
+            image=moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+
+      - name: Build the release archive
+        env:
+          BUILDER: ${{ steps.builder.outputs.name }}
+          DOOR: ${{ steps.release.outputs.door }}
+          NAME: ${{ steps.release.outputs.name }}
+          CREATED: ${{ steps.release.outputs.created }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/release"
+          mkdir "$out"
+          args=(--builder "$BUILDER" --platform linux/arm64 --file moum/Dockerfile
+                --build-arg "MOUM_DOOR=$DOOR" --build-arg "MOUM_SOURCE_REVISION=$GITHUB_SHA"
+                --build-arg "BUILD_CREATED=$CREATED")
+          # The form the environment publisher takes: one index, the arm64 image,
+          # and BuildKit's SPDX and SLSA statements about it.
+          # The tag names the statements' subject. Without one they have none and the publisher refuses them.
+          docker buildx build "${args[@]}" --provenance=mode=min,version=v1 --sbom=true \
+            --tag "moum-buzz-relay:$TAG" --output "type=oci,dest=$out/$NAME.oci.tar" .
+          python3 moum/release-check.py "$out/$NAME.oci.tar" "$TAG" "$GITHUB_SHA" > "$out/release.json"
+          jq -r .index "$out/release.json" > "$out/index.digest"
+          # The same layers in docker form, to run them. Nothing is compiled again.
+          docker buildx build "${args[@]}" --provenance=false --sbom=false --tag moum-buzz-relay:smoke \
+            --output "type=docker,dest=$RUNNER_TEMP/smoke.tar" .
+          docker load --input "$RUNNER_TEMP/smoke.tar"
+          rm -f "$RUNNER_TEMP/smoke.tar"
+          diff <(jq -r '.diffIds[]' "$out/release.json") \
+               <(docker image inspect --format '{{range .RootFS.Layers}}{{println .}}{{end}}' moum-buzz-relay:smoke | sed '/^$/d')
+
+      - name: Run the built binaries
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/release"
+          run() { docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges "$@"; }
+          run --entrypoint /usr/local/bin/buzz-admin moum-buzz-relay:smoke --help > /dev/null
+          run --entrypoint /bin/sh moum-buzz-relay:smoke -c 'ldd /usr/local/bin/buzz-relay' > "$RUNNER_TEMP/ldd.txt" 2>&1 || true
+          cat "$RUNNER_TEMP/ldd.txt"
+          grep -q 'libc\.so' "$RUNNER_TEMP/ldd.txt"
+          if grep -q 'not found' "$RUNNER_TEMP/ldd.txt"; then exit 1; fi
+          run --entrypoint /bin/sh moum-buzz-relay:smoke -c 'cd /usr/local/bin && sha256sum buzz-relay buzz-admin' > "$out/binaries.sha256"
+          run --entrypoint /bin/cat moum-buzz-relay:smoke /usr/share/licenses/moum-buzz-relay/LICENSE | cmp - LICENSE
+          run --entrypoint /bin/cat moum-buzz-relay:smoke /usr/share/licenses/moum-buzz-relay/CHANGES.md | cmp - moum/CHANGES.md
+          # For the record: other licence and notice files the unchanged upstream layers carry.
+          container=$(docker create moum-buzz-relay:smoke)
+          docker export "$container" | tar -tf - | grep -i -E '(^|/)(licen[sc]e|notice|copying)[^/]*$' \
+            | grep -v -E '^usr/share/(doc|common-licenses)/' > "$out/notice-paths.txt" || true
+          docker rm "$container" > /dev/null
+
+      - name: Compare with an earlier recorded relay binary
+        if: inputs.reproduce_door != ''
+        env:
+          BUILDER: ${{ steps.builder.outputs.name }}
+          CREATED: ${{ steps.release.outputs.created }}
+          REPRO_DOOR: ${{ inputs.reproduce_door }}
+          REPRO_SHA: ${{ inputs.reproduce_relay_sha256 }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/release"
+          docker buildx build --builder "$BUILDER" --platform linux/arm64 --file moum/Dockerfile --target binaries \
+            --build-arg "MOUM_DOOR=$REPRO_DOOR" --build-arg "MOUM_SOURCE_REVISION=$GITHUB_SHA" \
+            --build-arg "BUILD_CREATED=$CREATED" --provenance=false --sbom=false \
+            --output "type=local,dest=$RUNNER_TEMP/reproduced" .
+          rebuilt=$(sha256sum "$RUNNER_TEMP/reproduced/buzz-relay" | cut -d' ' -f1)
+          verdict=DIFFERENT
+          [[ "$rebuilt" != "$REPRO_SHA" ]] || verdict=SAME
+          {
+            echo "door.$REPRO_DOOR relay binary rebuilt from this tree: $verdict"
+            echo "recorded $REPRO_SHA"
+            echo "rebuilt  $rebuilt"
+          } | tee "$out/reproduction.txt"
+          [[ "$verdict" == SAME ]] || echo "::warning::the rebuilt door.$REPRO_DOOR relay binary differs from the recorded one"
+
+      - name: Describe the release
+        env:
+          NAME: ${{ steps.release.outputs.name }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/release"
+          {
+            echo "Relay image \`$TAG\`, linux/arm64."
+            echo
+            echo "- Source: this repository at \`$GITHUB_SHA\`"
+            echo "- Upstream base: block/buzz \`$(jq -r .upstreamRevision release.json)\`"
+            echo "- Index digest: \`$(jq -r .index release.json)\`"
+            echo "- Image manifest digest: \`$(jq -r .manifest release.json)\`"
+            echo
+            echo "\`$NAME.oci.tar\` is an OCI archive with the image and BuildKit's SPDX and SLSA statements."
+            echo "Check it against \`SHA256SUMS\`, then give the archive and the index digest to the environment publisher."
+            echo "Rollback hazards: \`moum/README.md\`."
+            if [[ -f reproduction.txt ]]; then
+              echo
+              echo '```'
+              cat reproduction.txt
+              echo '```'
+            fi
+          } > notes.md
+          sha256sum -- *.oci.tar release.json index.digest binaries.sha256 notice-paths.txt > SHA256SUMS
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release
+          path: release
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd release
+          sha256sum --check SHA256SUMS
+          assets=(./*.oci.tar SHA256SUMS release.json index.digest binaries.sha256 notice-paths.txt)
+          [[ ! -f reproduction.txt ]] || assets+=(reproduction.txt)
+          gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md "${assets[@]}"
